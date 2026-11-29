@@ -3,26 +3,26 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Email8:Store
 // SPDX-License-Identifier: Apache-2.0
 
-//! Email8:Store admin UI (RFW) - page definitions served to Sentin8:Dash.
+//! Email8:Store admin UI (SDUI) - page definitions served to Sentin8:Dash.
 
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
     Json,
 };
-use sentin8::rfw::page::*;
-use sentin8::rfw::response::AdminUiResponse;
-use sentin8::rfw::widget::*;
+use sentin8::sdui::page::*;
+use sentin8::sdui::response::AdminUiResponse;
+use sentin8::sdui::widget::*;
 
 use crate::data_api::AppState;
 
-/// `GET /v1/admin/ui/{page}` - RFW definition for the requested page.
+/// `GET /v1/admin/ui/{page}` - SDUI definition for the requested page.
 #[utoipa::path(
     get,
     path = "/v1/admin/{page}",
-    params(("page" = String, Path, description = "RFW page name")),
+    params(("page" = String, Path, description = "SDUI page name")),
     responses(
-        (status = 200, description = "RFW page definition", body = sentin8::rfw::AdminUiResponse),
+        (status = 200, description = "SDUI page definition", body = sentin8::sdui::AdminUiResponse),
         (status = 403, description = "Policy deny"),
         (status = 404, description = "Unknown page"),
     ),
@@ -62,10 +62,10 @@ pub async fn get_admin_ui(
 
 fn overview_page() -> AdminUiPage {
     AdminPage::new("Email Overview")
-        .widget(RemoteWidget::Card(WidgetCard {
+        .widget(SduiWidget::Card(WidgetCard {
             title: Some("Mail Platform".into()),
             subtitle: None,
-            children: vec![RemoteWidget::Text(WidgetText {
+            children: vec![SduiWidget::Text(WidgetText {
                 text: "Principals, domains, groups and quotas for this mail environment.".into(),
                 text_type: WidgetTextType::Body,
                 align: TextAlign::Left,
@@ -78,7 +78,7 @@ fn overview_page() -> AdminUiPage {
 
 fn users_page() -> AdminUiPage {
     AdminPage::new("Mail Users")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "name".into(),
@@ -122,7 +122,7 @@ fn users_page() -> AdminUiPage {
 
 fn domains_page() -> AdminUiPage {
     AdminPage::new("Mail Domains")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "name".into(),
@@ -159,7 +159,7 @@ fn domains_page() -> AdminUiPage {
 
 fn groups_page() -> AdminUiPage {
     AdminPage::new("Mailing Lists")
-        .widget(RemoteWidget::DataTable(WidgetDataTable {
+        .widget(SduiWidget::DataTable(WidgetDataTable {
             columns: vec![
                 WidgetDataTableColumn {
                     key: "address".into(),
@@ -189,7 +189,7 @@ fn groups_page() -> AdminUiPage {
 
 fn quotas_page() -> AdminUiPage {
     AdminPage::new("Quotas")
-        .widget(RemoteWidget::Form(WidgetForm {
+        .widget(SduiWidget::Form(WidgetForm {
             fields: vec![WidgetFormField {
                 key: "default_account_quota_bytes".into(),
                 label: "Default Account Quota (bytes)".into(),

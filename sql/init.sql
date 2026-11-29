@@ -417,7 +417,7 @@ CREATE TABLE IF NOT EXISTS email8.file_nodes (
     PRIMARY KEY (account_id, id)
 );
 
--- ── Policy rows (env-scoped config; admin via RFW) ────────────────────────
+-- ── Policy rows (env-scoped config; admin via SDUI) ────────────────────────
 CREATE TABLE IF NOT EXISTS email8.quota_policy (
     env_id        UUID PRIMARY KEY,
     default_account_quota_bytes BIGINT NOT NULL DEFAULT 10737418240, -- 10 GiB

@@ -92,7 +92,7 @@ Module map:
 | `auth.rs` | `require_mail_auth` (cert-first via WorkloadMap, bearer fallback), `MailAuth{auth,account_id}`, `set_mail_tenant_context`, `bind_account` (sub→principal) |
 | `event_consumer.rs` | Bus SSE consumer (`sentin8:auth:user:created`), explicit ACK, NACK-with-delay |
 | `push_stream.rs` | SSE EventSource feed for `/jmap/eventsource` (`event: state` + ping) |
-| `admin_data.rs`/`admin_ui.rs` | RFW pages + data endpoints |
+| `admin_data.rs`/`admin_ui.rs` | SDUI pages + data endpoints |
 | `storage_auth.rs` | Storage blob client (cert identity) |
 
 **JMAP request lifecycle:**
@@ -265,7 +265,7 @@ sequenceDiagram
 
 | Method | Path | Gate | Purpose |
 |---|---|---|---|
-| GET/POST | `/v1/admin/{*page}` | `email8:admin:*` | RFW pages `overview`(0xe1b1), `users`(0xe7fd), `domains`(0xe157), `groups`(0xe8af), `quotas`(0xe263) |
+| GET/POST | `/v1/admin/{*page}` | `email8:admin:*` | SDUI pages `overview`(0xe1b1), `users`(0xe7fd), `domains`(0xe157), `groups`(0xe8af), `quotas`(0xe263) |
 | * | `/v1/admin/policy-sets…`, `/relations…`, `/attributes…` | platform policy admin | shared Shield admin surface |
 
 **Error codes** (12 registered): `email8_mailbox_not_found`,

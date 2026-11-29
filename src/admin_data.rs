@@ -3,7 +3,7 @@
 // SPDX-FileCopyrightText: Copyright Contributors to the Email8:Store
 // SPDX-License-Identifier: Apache-2.0
 
-//! Admin data endpoints (RFW data sources) - `POST /v1/admin/{page}`.
+//! Admin data endpoints (SDUI data sources) - `POST /v1/admin/{page}`.
 //!
 //! Every admin handler enforces the §5.1 hardening: `target_env_id`
 //! REQUIRED (no fallback to the token's env), RLS context set on the same
@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use sentin8::rfw::policy_pages::AdminDataRows;
+use sentin8::sdui::policy_pages::AdminDataRows;
 use uuid::Uuid;
 
 use crate::auth;

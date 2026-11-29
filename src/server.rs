@@ -133,7 +133,7 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
         )
         .route("/v1/internal/sieve/delete", post(data_api::sieve_delete))
         .route("/v1/internal/sieve/rename", post(data_api::sieve_rename))
-        // Admin API + RFW pages
+        // Admin API + SDUI pages
         .route(
             "/v1/admin/{*page}",
             post(crate::admin_data::admin_data).get(crate::admin_ui::get_admin_ui),
