@@ -138,6 +138,17 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
             "/v1/admin/{*page}",
             post(crate::admin_data::admin_data).get(crate::admin_ui::get_admin_ui),
         )
+        // Domain write API (the mail-domain registry - previously DB-only).
+        // Routed BEFORE the `{*page}` catch-all so the literal path wins; a
+        // wildcard route in axum matches the most specific registration.
+        .route(
+            "/v1/admin/domains",
+            post(crate::admin_data::register_domain).put(crate::admin_data::update_domain),
+        )
+        .route(
+            "/v1/admin/groups",
+            post(crate::admin_data::register_group),
+        )
         // ── Sentin8:Policy admin API (Phase 28 §3.6 - shared
         // implementation; handlers generic over this state via
         // HasPolicyAdmin).

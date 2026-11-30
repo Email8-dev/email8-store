@@ -173,3 +173,264 @@ fn err_db(e: sqlx::Error) -> (StatusCode, String) {
     tracing::error!(error = %e, "email8:store: admin database error");
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
+
+// ── Domain write API ──────────────────────────────────────────────────────
+//
+// `email8.domains` is the mail plane's tenant registry (the MTA resolves an
+// inbound recipient domain to its env through it). Until now the only way to
+// register a domain was a direct database write, which forced every end-to-end
+// suite to reach into Postgres - the exact backdoor the platform's e2e rule
+// forbids (engine DESIGN.md §1 "product gaps a suite uncovers are fixed in the
+// owning service"). These endpoints are that fix: the e2e suite and the admin
+// UI both go through them.
+
+/// A domain-registration request body.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct DomainWrite {
+    /// The domain name, e.g. `example.test`.
+    pub name: String,
+    /// Optional human description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the domain accepts mail (default true).
+    #[serde(default = "default_true")]
+    pub is_enabled: bool,
+    /// Whether the domain relays outbound mail (default false).
+    #[serde(default)]
+    pub allow_relaying: bool,
+    /// Optional DMARC/report address.
+    #[serde(default)]
+    pub report_address: Option<String>,
+    /// Optional catch-all account id (a principal in the same env).
+    #[serde(default)]
+    pub catch_all_account_id: Option<Uuid>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /v1/admin/domains` - register (or update) a tenant mail domain.
+///
+/// Idempotent on `(env_id, lower(name))`: a re-post updates the mutable fields
+/// rather than failing, so a re-run of a provisioning step converges.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/domains",
+    params(
+        ("target_env_id" = Uuid, Query, description = "REQUIRED target env"),
+    ),
+    request_body = DomainWrite,
+    responses(
+        (status = 201, description = "Domain registered"),
+        (status = 400, description = "Missing target_env_id or invalid name"),
+        (status = 403, description = "Missing email8 admin scope"),
+    ),
+    tag = "email8-store",
+)]
+pub async fn register_domain(
+    State(state): State<StateHack>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+    Json(body): Json<DomainWrite>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    write_domain(state, headers, q, body, true).await
+}
+
+/// `PUT /v1/admin/domains` - the update alias (same contract as POST).
+#[utoipa::path(
+    put,
+    path = "/v1/admin/domains",
+    params(
+        ("target_env_id" = Uuid, Query, description = "REQUIRED target env"),
+    ),
+    request_body = DomainWrite,
+    responses(
+        (status = 201, description = "Domain updated"),
+        (status = 400, description = "Missing target_env_id or invalid name"),
+        (status = 403, description = "Missing email8 admin scope"),
+    ),
+    tag = "email8-store",
+)]
+pub async fn update_domain(
+    State(state): State<StateHack>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+    Json(body): Json<DomainWrite>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    write_domain(state, headers, q, body, false).await
+}
+
+/// Shared register/update path.
+async fn write_domain(
+    state: StateHack,
+    headers: HeaderMap,
+    q: AdminQuery,
+    body: DomainWrite,
+    _create: bool,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let env_id = q
+        .target_env_id
+        .ok_or((StatusCode::BAD_REQUEST, "missing target_env_id".into()))?;
+    let name = body.name.trim().to_lowercase();
+    if name.is_empty() || !name.contains('.') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "domain name must be a fully qualified name".into(),
+        ));
+    }
+
+    let _a = auth::require_mail_auth(
+        &state.config,
+        &state.workload_registry,
+        &state.core.admin.policy,
+        &headers,
+        "email8:admin:domains",
+    )
+    .await?;
+
+    // Explicit transaction: the tenant-context stamp is transaction-local
+    // (set_config(..., true)), so it must share the connection with the write.
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    auth::set_mail_tenant_context(&mut tx, &_a, env_id, Uuid::nil()).await;
+
+    let row: (Uuid, String, bool, bool) = sqlx::query_as(
+        "INSERT INTO email8.domains \
+             (env_id, name, description, is_enabled, allow_relaying, report_address, \
+              catch_all_account_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (env_id, lower(name)) DO UPDATE SET \
+             description = COALESCE(EXCLUDED.description, email8.domains.description), \
+             is_enabled = EXCLUDED.is_enabled, \
+             allow_relaying = EXCLUDED.allow_relaying, \
+             report_address = COALESCE(EXCLUDED.report_address, email8.domains.report_address), \
+             catch_all_account_id = COALESCE(EXCLUDED.catch_all_account_id, \
+                                             email8.domains.catch_all_account_id), \
+             updated_at = now() \
+         RETURNING id, name, is_enabled, allow_relaying",
+    )
+    .bind(env_id)
+    .bind(&name)
+    .bind(&body.description)
+    .bind(body.is_enabled)
+    .bind(body.allow_relaying)
+    .bind(&body.report_address)
+    .bind(body.catch_all_account_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err_db)?;
+
+    tx.commit().await.map_err(err_db)?;
+
+    tracing::info!(env = %env_id, domain = %row.1, "email8:store: domain registered");
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": row.0, "name": row.1,
+            "is_enabled": row.2, "allow_relaying": row.3,
+        })),
+    ))
+}
+
+// ── Group write API ───────────────────────────────────────────────────────
+//
+// `email8.groups` / `email8.group_members` back the suite's mailing-list
+// scenarios. Like domains, they were DB-write-only; this closes the second half
+// so no suite needs a database credential (engine DESIGN.md §1).
+
+/// A mailing-list registration request.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+pub struct GroupWrite {
+    /// The list address, e.g. `team@example.test`.
+    pub address: String,
+    /// Optional human description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Member addresses (stored lower-cased; duplicates collapse).
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+/// `POST /v1/admin/groups` - register a mailing list and its members.
+///
+/// Idempotent on the list address: a re-post ensures the row and its members.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/groups",
+    params(
+        ("target_env_id" = Uuid, Query, description = "REQUIRED target env"),
+    ),
+    request_body = GroupWrite,
+    responses(
+        (status = 201, description = "Group registered"),
+        (status = 400, description = "Missing target_env_id or invalid address"),
+        (status = 403, description = "Missing email8 admin scope"),
+    ),
+    tag = "email8-store",
+)]
+pub async fn register_group(
+    State(state): State<StateHack>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+    Json(body): Json<GroupWrite>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    let env_id = q
+        .target_env_id
+        .ok_or((StatusCode::BAD_REQUEST, "missing target_env_id".into()))?;
+    let address = body.address.trim().to_lowercase();
+    if address.is_empty() || !address.contains('@') {
+        return Err((StatusCode::BAD_REQUEST, "group address must be an email address".into()));
+    }
+
+    let _a = auth::require_mail_auth(
+        &state.config,
+        &state.workload_registry,
+        &state.core.admin.policy,
+        &headers,
+        "email8:admin:groups",
+    )
+    .await?;
+
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    auth::set_mail_tenant_context(&mut tx, &_a, env_id, Uuid::nil()).await;
+
+    let group_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO email8.groups (env_id, address, description) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (env_id, lower(address)) DO UPDATE SET \
+             description = COALESCE(EXCLUDED.description, email8.groups.description) \
+         RETURNING id",
+    )
+    .bind(env_id)
+    .bind(&address)
+    .bind(&body.description)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(err_db)?;
+
+    for member in &body.members {
+        let member = member.trim().to_lowercase();
+        if member.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO email8.group_members (group_id, env_id, member_address) \
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(group_id)
+        .bind(env_id)
+        .bind(&member)
+        .execute(&mut *tx)
+        .await
+        .map_err(err_db)?;
+    }
+
+    tx.commit().await.map_err(err_db)?;
+    tracing::info!(env = %env_id, group = %address, "email8:store: group registered");
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": group_id, "address": address, "members": body.members.len(),
+        })),
+    ))
+}
