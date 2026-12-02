@@ -36,6 +36,7 @@ mod push_stream;
 mod registration;
 #[allow(dead_code)]
 mod server;
+mod sieve_filter;
 #[allow(dead_code)]
 mod storage_auth;
 mod store_ops;

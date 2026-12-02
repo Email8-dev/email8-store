@@ -18,5 +18,6 @@ pub mod openapi;
 pub mod push_stream;
 pub mod registration;
 pub mod server;
+pub mod sieve_filter;
 pub mod storage_auth;
 pub mod store_ops;

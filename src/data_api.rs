@@ -17,9 +17,9 @@ use axum::{
 use uuid::Uuid;
 
 use email8::contracts::{
-    BlobQuotaVerdict, ChangesSinceRequest, ChangesSinceResponse, CreateMailboxRequest,
-    IngestMessage, IngestedEmail, MailboxDto, ResolveAddressRequest, ResolvedAddress,
-    SubmitRequest, SubmitResponse,
+    BlobQuotaVerdict, ChangesSinceRequest, ChangesSinceResponse, Collection,
+    CreateMailboxRequest, IngestMessage, IngestedEmail, MailboxDto, ResolveAddressRequest,
+    ResolvedAddress, SubmitRequest, SubmitResponse,
 };
 use sqlx::Row;
 
@@ -303,11 +303,21 @@ pub async fn ingest(
     .await?;
     // Fetch the raw bytes from Storage before opening the transaction.
     let raw = fetch_blob(&state, &req.blob_hash).await?;
+    // One Storage client for the whole ingest: the blob read here and the
+    // account's Sieve script the filter loads (store design §2).
+    let storage = crate::storage_auth::storage_client(
+        &state.pool,
+        &state.config.sentin8_storage_url,
+        &["sentin8:storage:env:read"],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     auth::set_mail_tenant_context(&mut tx, &_a, req.env_id, req.account_id).await;
 
     let outcome = store_ops::ingest_email(
         &mut tx,
+        &storage,
         req.env_id,
         req.account_id,
         &raw,
@@ -316,8 +326,25 @@ pub async fn ingest(
         req.spam_percentage,
         &req.mailboxes,
     )
-    .await
-    .map_err(map_op)?;
+    .await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        // Discarded by a Sieve filter: nothing was filed, but the delivery
+        // SUCCEEDED (RFC 5228 §4.4) - answer 200 with a zeroed body so the
+        // MTA records the recipient as completed rather than retrying.
+        Err(store_ops::StoreOpError::Discarded) => {
+            tx.commit().await.map_err(err_db)?;
+            return Ok(Json(IngestedEmail {
+                email_id: Uuid::nil(),
+                account_id: req.account_id,
+                thread_id: Uuid::nil(),
+                mailboxes: Vec::new(),
+                change_id: 0,
+                size: raw.len() as i64,
+            }));
+        }
+        Err(e) => return Err(map_op(e)),
+    };
 
     // Outbox event: email8:mail:email:ingested (inbox-first, same tx window).
     // `user_id` (the principal's Sentin8:Auth sub) rides the payload so
@@ -390,6 +417,58 @@ pub async fn ingest(
     }
 
     tx.commit().await.map_err(err_db)?;
+    // Sieve `redirect` (RFC 5228 §4.2): a filter on this account forwards
+    // a copy of the message elsewhere. The Store files mail; the MTA owns
+    // the queue, so the forward rides `/v1/internal/submit`.
+    //
+    // That endpoint re-verifies the CALLER's token and its
+    // `email8:submission:send` scope, so it needs a credential the Store
+    // is allowed to present on the account's behalf. Until one is
+    // provisioned (`EMAIL8_STORE_TOKEN`), say so ONCE rather than firing
+    // a request that can only 401 - and never fail the delivery: the copy
+    // still reached the user's own mailbox, which is what RFC 5228 §4.2
+    // requires of a rule whose redirect cannot be honoured.
+    if let Some(target) = outcome.redirect_to.clone() {
+        match std::env::var("EMAIL8_STORE_TOKEN") {
+            Ok(token) if !token.is_empty() => {
+                let url = format!(
+                    "{}/v1/internal/submit",
+                    state.config.mta_url.trim_end_matches('/')
+                );
+                let body = serde_json::json!({
+                    "env_id": req.env_id,
+                    "account_id": req.account_id,
+                    // The submit DTO types `user_sub` as a UUID.
+                    "user_sub": _a.user_sub().unwrap_or(Uuid::nil()),
+                    // RFC 5228 §4.2 leaves the envelope sender to the
+                    // server; the null return path (<>) means "no bounce"
+                    // for a filter-generated forward.
+                    "return_path": "",
+                    "recipients": [target.clone()],
+                    "blob_hash": req.blob_hash,
+                    "size": 0,
+                    "source": "sieve",
+                    "idempotency_key": format!("sieve:{}", outcome.email_id),
+                });
+                if let Err(e) = reqwest::Client::new()
+                    .post(&url)
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                {
+                    tracing::warn!(
+                        error = %e, target = %target,
+                        "email8:store: sieve redirect could not be queued"
+                    );
+                }
+            }
+            _ => {
+                warn_redirect_unqueued_once(&target, outcome.email_id);
+            }
+        }
+    }
     Ok(Json(IngestedEmail {
         email_id: outcome.email_id,
         account_id: req.account_id,
@@ -888,14 +967,24 @@ pub async fn destroy_emails(
         .execute(&mut *tx)
         .await
         .map_err(err_db)?;
-        // Changelog `destroyed` entry per collection row.
+        // Changelog `destroyed` entry. The canonical row carries the
+        // allocated `change_id` + the `changes` document (the
+        // `change_type`/`record_id` columns are read-only conveniences,
+        // and `change_id` is NOT NULL - the former insert omitted it and
+        // every destroy answered 500).
+        let change = store_ops::next_change_id(&mut tx, req.account_id, Collection::Email)
+            .await
+            .map_err(map_op)?;
         sqlx::query(
             "INSERT INTO email8.changelog \
-                (env_id, account_id, change_type, collection, record_id, mailbox_id) \
-             VALUES ($1, $2, 'destroyed', 1, $3, $4)",
+                (account_id, env_id, collection, change_id, changes, change_type, record_id, mailbox_id) \
+             VALUES ($1, $2, $3, $4, $5, 'destroyed', $6, $7)",
         )
-        .bind(req.env_id)
         .bind(req.account_id)
+        .bind(req.env_id)
+        .bind(Collection::Email as u16 as i16)
+        .bind(change)
+        .bind(serde_json::json!([{"op": "destroy", "id": id}]))
         .bind(id)
         .bind(req.mailbox_id)
         .execute(&mut *tx)
@@ -1029,14 +1118,21 @@ pub async fn set_email_keywords(
         .await
         .map_err(err_db)?;
     }
-    // Changelog updated entry.
+    // Changelog updated entry (same canonical shape as the destroy path:
+    // `change_id` is NOT NULL).
+    let change = store_ops::next_change_id(&mut tx, req.account_id, Collection::Email)
+        .await
+        .map_err(map_op)?;
     sqlx::query(
         "INSERT INTO email8.changelog \
-            (env_id, account_id, change_type, collection, record_id) \
-         VALUES ($1, $2, 'updated', 1, $3)",
+            (account_id, env_id, collection, change_id, changes, change_type, record_id) \
+         VALUES ($1, $2, $3, $4, $5, 'updated', $6)",
     )
-    .bind(req.env_id)
     .bind(req.account_id)
+    .bind(req.env_id)
+    .bind(Collection::Email as u16 as i16)
+    .bind(change)
+    .bind(serde_json::json!([{"op": "upd", "id": req.email_id}]))
     .bind(req.email_id)
     .execute(&mut *tx)
     .await
@@ -1180,11 +1276,28 @@ pub async fn ingest_append(
         )
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    // Ingest into the target mailbox.
+    // Ingest into the target mailbox. An APPEND names its mailbox
+    // explicitly, so Sieve does not redirect it (the plan only applies to
+    // the default INBOX filing) - but a `discard` still drops it.
+    let storage = crate::storage_auth::storage_client(
+        &state.pool,
+        &state.config.sentin8_storage_url,
+        &["sentin8:storage:env:read"],
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     auth::set_mail_tenant_context(&mut tx, &_a, req.env_id, req.account_id).await;
+    // The holder binding is what admits the child-table writes
+    // (`email_mailboxes`, `changelog`); the 8-arg context stamp alone
+    // leaves `app.account_id` unset and RLS rejects the membership row.
+    let _ = sqlx::query("SELECT set_config('app.account_id', $1::text, true)")
+        .bind(req.account_id.to_string())
+        .execute(&mut *tx)
+        .await;
     let outcome = store_ops::ingest_email(
         &mut tx,
+        &storage,
         req.env_id,
         req.account_id,
         &raw,
@@ -1193,8 +1306,18 @@ pub async fn ingest_append(
         None,
         &[req.mailbox_id],
     )
-    .await
-    .map_err(err_op)?;
+    .await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(store_ops::StoreOpError::Discarded) => {
+            tx.commit().await.map_err(err_db)?;
+            return Ok(Json(AppendResult {
+                email_id: Uuid::nil(),
+                imap_uid: Some(0),
+            }));
+        }
+        Err(e) => return Err(map_op(e)),
+    };
     tx.commit().await.map_err(err_db)?;
     Ok(Json(AppendResult {
         email_id: outcome.email_id,
@@ -1379,7 +1502,7 @@ pub async fn sieve_put(
     // path reuses the existing id via ON CONFLICT). Entity ids are
     // DB-generated UUIDs; sequences only back change-id counters now.
     let id = uuid::Uuid::new_v4();
-    let result = sqlx::query(
+    let _result = sqlx::query(
         "INSERT INTO email8.sieve_scripts \
             (env_id, account_id, id, name, blob_hash, size, is_active) \
          VALUES ($1, $2, $6, $3, $4, $5, false) \
@@ -1395,7 +1518,10 @@ pub async fn sieve_put(
     .execute(&mut *tx)
     .await
     .map_err(err_db)?;
-    let _ = result;
+    // Without this commit the row was rolled back the moment `tx` dropped:
+    // PUTSCRIPT answered OK, SETACTIVE answered OK, and the account still
+    // had no script - so no rule ever ran (SIEVE-01).
+    tx.commit().await.map_err(err_db)?;
     Ok(Json(SieveStored { stored: true }))
 }
 
@@ -1578,10 +1704,25 @@ pub async fn sieve_rename(
     Ok(Json(SieveRenamed { renamed: true }))
 }
 
+/// Warn (once per process) that a Sieve `redirect` could not be queued
+/// because no Store→MTA credential is provisioned. A repeated identical
+/// warning per message would drown the log; the CONDITION is what matters.
+fn warn_redirect_unqueued_once(target: &str, email_id: Uuid) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            target = %target, email_id = %email_id,
+            "email8:store: sieve redirect not queued - set EMAIL8_STORE_TOKEN \
+             (a credential carrying email8:submission:send) to enable forwards; \
+             the message was still filed for the account"
+        );
+    }
+}
+
 fn err_db(e: sqlx::Error) -> (StatusCode, String) {
     tracing::error!(error = %e, "email8:store: database error");
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())}
 
 fn err_op(e: store_ops::StoreOpError) -> (StatusCode, String) {
     map_op(e)
@@ -1594,6 +1735,9 @@ fn map_op(e: store_ops::StoreOpError) -> (StatusCode, String) {
         store_ops::StoreOpError::MailboxNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
         store_ops::StoreOpError::QuotaExceeded => (StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
         store_ops::StoreOpError::Conflict => (StatusCode::CONFLICT, e.to_string()),
+        // A Sieve discard is a successful delivery that filed nothing -
+        // 200 so the MTA acknowledges to the sender (RFC 5228 §4.4).
+        store_ops::StoreOpError::Discarded => (StatusCode::OK, e.to_string()),
     }
 }
 

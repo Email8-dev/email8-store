@@ -204,7 +204,10 @@ pub async fn thread_get(
         .await?;
         list.push(json!({
             "id": id.to_string(),
-            "emails": emails.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+            // RFC 8621 §5.1 - the Thread object's property is `emailIds`
+            // (the former `emails` was not a JMAP property at all, so
+            // every conversation view saw a thread with no messages).
+            "emailIds": emails.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
             "subject": r.get::<Option<String>, _>("subject"),
         }));
     }
@@ -634,6 +637,7 @@ async fn email_create_one(
 
     let outcome = crate::store_ops::ingest_email(
         conn,
+        &storage,
         m.env_id(),
         account_id,
         &raw,

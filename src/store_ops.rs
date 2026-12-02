@@ -37,6 +37,11 @@ pub enum StoreOpError {
     QuotaExceeded,
     #[error("document conflict (retry)")]
     Conflict,
+    /// A Sieve `discard`/`reject` took the message: it is accepted for
+    /// delivery and then dropped, so no mailbox ever holds it (RFC 5228
+    /// §4.4 - "silently discarded"). Callers answer the SMTP client 250.
+    #[error("discarded by a Sieve filter")]
+    Discarded,
 }
 
 // ── Sequence allocation (legacy DocumentId/ChangeId counters) ─────────────
@@ -49,16 +54,43 @@ pub async fn allocate_ids(
     kind: &str,
     count: i64,
 ) -> StoreResult<i64> {
-    // env_id rides along from the principals row (sequences now carry it
-    // for RLS; the upsert keeps the first-seen env binding).
+    // `sequences` is FORCE-RLS on `env_id = sentin8_current_env_id()`.
+    // Resolving the env with a sub-select does NOT help: RLS validates the
+    // candidate row from the INSERT's explicit columns, so a missing
+    // `env_id` raised "new row violates row-level security policy for
+    // table sequences" even under a correct tenant context. Read the
+    // tenant first, then write it explicitly.
+    //
+    // The read may come back empty: `principals` is holder-tier RLS and
+    // the holder binding (`app.account_id`) is NOT set on every internal
+    // path (the IMAP destroy/append endpoints stamp only the env). That
+    // is not a reason to fail a delivery - fall back to the mailbox the
+    // account always owns, which carries the same `env_id`.
+    let env_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT env_id FROM email8.principals WHERE id = $1")
+            .bind(account_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let env_id = match env_id {
+        Some(e) => e,
+        None => {
+            sqlx::query_scalar(
+                "SELECT env_id FROM email8.mailboxes WHERE account_id = $1 LIMIT 1",
+            )
+            .bind(account_id)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+    };
     let upsert = sqlx::query_scalar::<_, i64>(
         r#"INSERT INTO email8.sequences (account_id, env_id, kind, next_id)
-           VALUES ($1, (SELECT env_id FROM email8.principals WHERE id = $1), $2, 1 + $3)
+           VALUES ($1, $2, $3, 1 + $4)
            ON CONFLICT (account_id, kind) DO UPDATE
-              SET next_id = email8.sequences.next_id + $3
-           RETURNING next_id - $3"#,
+              SET next_id = email8.sequences.next_id + $4
+           RETURNING next_id - $4"#,
     )
     .bind(account_id)
+    .bind(env_id)
     .bind(kind)
     .bind(count)
     .fetch_one(&mut *conn)
@@ -238,6 +270,7 @@ pub async fn bootstrap_mailboxes(
 /// the caller's transaction.
 pub async fn ingest_email(
     conn: &mut PgConnection,
+    storage: &sentin8_storage_sdk::client::StorageClient,
     env_id: Uuid,
     account_id: Uuid,
     raw: &[u8],
@@ -300,8 +333,30 @@ pub async fn ingest_email(
     // Resolve target mailboxes (default INBOX) and allocate IMAP UIDs.
     let mut mailboxes: Vec<Uuid> = target_mailboxes.to_vec();
     let inbox_id = default_inbox_id(conn, env_id, account_id).await?;
+    // Sieve `redirect`: remember the forwarding target for the endpoint
+    // that emits the outbox event (the Store files mail, it does not
+    // speak SMTP - the MTA drains `email8:sieve:redirect`).
+    let mut redirect_to: Option<String> = None;
+    let mut drop_silently = false;
     if mailboxes.is_empty() {
         mailboxes = vec![inbox_id];
+        // Sieve (store design §2 - filtering is ours): the account's
+        // active script decides the filing. `fileinto` SUPPRESSES the
+        // implicit keep (RFC 5228 §2.7.3.1), `keep` restores it, and
+        // `discard`/`reject` file nothing at all. Only the default
+        // (INBOX) filing is redirected - an explicit target (JMAP
+        // create, APPEND) is the caller's decision and always wins.
+        if let Some(plan) =
+            crate::sieve_filter::load_plan(conn, storage, env_id, account_id, raw).await?
+        {
+            drop_silently = plan.drop;
+            redirect_to = plan.redirect.clone();
+            if let Some(targets) = plan.plan_mailboxes(inbox_id) {
+                if !targets.is_empty() {
+                    mailboxes = targets;
+                }
+            }
+        }
     }
     // Spam re-file: ≥50 goes to Junk instead of INBOX - UNLESS a ham
     // override fires (design §2.3): the sender is in the recipient's
@@ -313,6 +368,12 @@ pub async fn ingest_email(
     if spam && mailboxes == vec![inbox_id] {
         mailboxes = vec![junk_id(conn, env_id, account_id).await?];
     }
+    // A Sieve `discard`/`reject` ends the delivery here: the message is
+    // never filed, so no mailbox (and no JMAP query) ever sees it.
+    if drop_silently {
+        return Err(StoreOpError::Discarded);
+    }
+
     let mut uids = HashMap::new();
     for mailbox_id in &mailboxes {
         let uid: i64 = sqlx::query_scalar(
@@ -370,16 +431,21 @@ pub async fn ingest_email(
     .execute(&mut *conn)
     .await?;
 
-    // Membership rows.
+    // Membership rows. `env_id` is bound EXPLICITLY: the table's RLS
+    // WITH CHECK reads the inserted row's columns, and a sub-SELECT for
+    // `env_id` is not visible to it - that form raised "new row violates
+    // row-level security policy for table email_mailboxes" on every
+    // APPEND (EDGE-06).
     for mailbox_id in &mailboxes {
         sqlx::query(
             "INSERT INTO email8.email_mailboxes (account_id, env_id, email_id, mailbox_id, imap_uid) \
-             VALUES ($1, (SELECT env_id FROM email8.principals WHERE id = $1), $2, $3, $4)",
+             VALUES ($1, $5, $2, $3, $4)",
         )
         .bind(account_id)
         .bind(email_id)
         .bind(mailbox_id)
         .bind(uids[mailbox_id])
+        .bind(env_id)
         .execute(&mut *conn)
         .await?;
     }
@@ -396,12 +462,13 @@ pub async fn ingest_email(
     .await?;
     sqlx::query(
         "INSERT INTO email8.thread_members (account_id, env_id, thread_id, email_id) \
-         VALUES ($1, (SELECT env_id FROM email8.principals WHERE id = $1), $2, $3) \
+         VALUES ($1, $4, $2, $3) \
          ON CONFLICT (account_id, thread_id, email_id) DO NOTHING",
     )
     .bind(account_id)
     .bind(thread_id)
     .bind(email_id)
+    .bind(env_id)
     .execute(&mut *conn)
     .await?;
 
@@ -438,18 +505,19 @@ pub async fn ingest_email(
     let email_change = next_change_id(conn, account_id, Collection::Email).await?;
     sqlx::query(
         "INSERT INTO email8.changelog (account_id, env_id, collection, change_id, changes) \
-         VALUES ($1, (SELECT env_id FROM email8.principals WHERE id = $1), $2, $3, $4)",
+         VALUES ($1, $5, $2, $3, $4)",
     )
     .bind(account_id)
     .bind(Collection::Email as u16 as i16)
     .bind(email_change)
     .bind(serde_json::json!([{"op": "ins", "id": email_id}]))
+    .bind(env_id)
     .execute(&mut *conn)
     .await?;
     let mailbox_change = next_change_id(conn, account_id, Collection::Mailbox).await?;
     sqlx::query(
         "INSERT INTO email8.changelog (account_id, env_id, collection, change_id, changes) \
-         VALUES ($1, (SELECT env_id FROM email8.principals WHERE id = $1), $2, $3, $4)",
+         VALUES ($1, $5, $2, $3, $4)",
     )
     .bind(account_id)
     .bind(Collection::Mailbox as u16 as i16)
@@ -458,6 +526,7 @@ pub async fn ingest_email(
         .iter()
         .map(|m| serde_json::json!({"op": "upd", "id": m}))
         .collect::<Vec<_>>()))
+    .bind(env_id)
     .execute(&mut *conn)
     .await?;
 
@@ -490,6 +559,7 @@ pub async fn ingest_email(
         is_imip: imip_method.is_some(),
         imip_method,
         imip_uid,
+        redirect_to,
     })
 }
 
@@ -511,6 +581,10 @@ pub struct IngestOutcome {
     pub imip_method: Option<String>,
     /// The iCalendar UID of the scheduling object.
     pub imip_uid: Option<String>,
+    /// A Sieve `redirect` target (RFC 5228 §4.2). The ingest endpoint
+    /// emits `email8:sieve:redirect` so the MTA forwards the copy - the
+    /// Store files mail, it does not speak SMTP.
+    pub redirect_to: Option<String>,
 }
 
 // ── Changelog queries ─────────────────────────────────────────────────────
@@ -880,7 +954,54 @@ async fn default_inbox_id(
     role_mailbox_id(conn, env_id, account_id, "inbox").await
 }
 
+
 /// The account's Junk mailbox id (role 'junk' from bootstrap_mailboxes).
 async fn junk_id(conn: &mut PgConnection, env_id: Uuid, account_id: Uuid) -> StoreResult<Uuid> {
     role_mailbox_id(conn, env_id, account_id, "junk").await
+}
+
+/// Look a mailbox up by name (case-insensitive). `None` = it does not
+/// exist. Used by Sieve `fileinto` (RFC 5232) to resolve a rule's target
+/// before falling back to creating it.
+pub(crate) async fn mailbox_id_by_name(
+    conn: &mut PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+    name: &str,
+) -> StoreResult<Option<Uuid>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM email8.mailboxes \
+         WHERE env_id = $1 AND account_id = $2 AND lower(name) = lower($3) LIMIT 1",
+    )
+    .bind(env_id)
+    .bind(account_id)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(id)
+}
+
+/// Create a plain (role-less) mailbox. RFC 5232 §2.4.2.2: a `fileinto`
+/// naming a folder that does not exist yet implicitly creates it, so the
+/// delivery path needs a mailbox writer that is not a JMAP round trip.
+pub(crate) async fn create_mailbox(
+    conn: &mut PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+    name: &str,
+) -> StoreResult<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO email8.mailboxes \
+             (id, env_id, account_id, name, role, parent_id, sort_order, uid_validity) \
+         VALUES ($1, $2, $3, $4, NULL, NULL, 100, $5)",
+    )
+    .bind(id)
+    .bind(env_id)
+    .bind(account_id)
+    .bind(name)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
 }
