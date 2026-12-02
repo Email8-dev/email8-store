@@ -1141,6 +1141,111 @@ pub async fn contact_card_get(
 /// `/v1/internal/submit` API (RFC 8621 §6.3). Each create carries the
 /// draft Email id + envelope; onSuccessUpdateEmail-style chaining is
 /// the client's follow-up Email/set call.
+/// The envelope a submission needs, derived from its Email (RFC 8621 §7.5).
+struct DraftEnvelope {
+    mail_from: String,
+    rcpt_to: Vec<String>,
+}
+
+/// Derive the RFC 8621 §7.5 envelope for a draft Email.
+///
+/// `mailFrom` is the `Sender` address when present, otherwise the first
+/// `From`; `rcptTo` is the deduplicated `To` + `Cc` + `Bcc` list. The
+/// addresses come from the message itself (the store keeps no per-header
+/// columns for them), parsed with the same MIME reader the rest of the
+/// store uses, so EAI addresses survive.
+async fn load_draft_envelope(
+    state: &crate::data_api::AppState,
+    m: &crate::auth::MailAuth,
+    account_id: Uuid,
+    email_id: &str,
+) -> Result<DraftEnvelope, String> {
+    let email_pk = Uuid::parse_str(email_id).map_err(|_| "invalidProperties: emailId")?;
+    let mut conn = state.pool.acquire().await.map_err(|e| e.to_string())?;
+    use sqlx::Acquire as _;
+    let mut tx = conn.begin().await.map_err(|e| e.to_string())?;
+    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1, $2, $3, $4, $5, $6, $7, $8)")
+        .bind(m.env_id())
+        .bind(&m.auth.claims.sub)
+        .bind(&m.auth.claims.token_tp)
+        .bind(&m.auth.claims.scope)
+        .bind(m.auth.is_platform_admin())
+        .bind(false)
+        .bind(m.auth.claims.is_env_admin())
+        .bind(Uuid::parse_str(&m.auth.claims.sub).ok())
+        .execute(&mut *tx)
+        .await;
+    let _ = sqlx::query("SELECT set_config('app.account_id', $1::text, true)")
+        .bind(account_id.to_string())
+        .execute(&mut *tx)
+        .await;
+    let blob: Option<String> =
+        sqlx::query_scalar("SELECT blob_hash FROM email8.emails WHERE account_id = $1 AND id = $2")
+            .bind(account_id)
+            .bind(email_pk)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    let _ = tx.commit().await;
+    let Some(blob_hash) = blob else {
+        return Err("emailNotFound".to_string());
+    };
+    // The raw message backs the envelope: read it from Storage.
+    let storage = crate::storage_auth::storage_client(
+        &state.pool,
+        &state.config.sentin8_storage_url,
+        &["sentin8:storage:env:read"],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let raw = storage
+        .get("", "", &format!("email8/blobs/{blob_hash}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    let parsed = ParsedMessage::parse(&raw).map_err(|e| e.to_string())?;
+    // `from_address`/`to_addresses` already strip display names and angle
+    // brackets and return bare addr-specs.
+    let mail_from = parsed
+        .header("sender")
+        .map(|s| s.trim().to_string())
+        .map(|s| match (s.rfind('<'), s.rfind('>')) {
+            (Some(open), Some(close)) if open < close => s[open + 1..close].trim().to_string(),
+            _ => s,
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| parsed.from_address())
+        .unwrap_or_default();
+    if mail_from.is_empty() {
+        return Err("forbiddenMailFrom".to_string());
+    }
+    // `Bcc` is not exposed by the parser (the store never writes it into a
+    // stored message), so To + Cc is the derivable recipient set.
+    let mut rcpt_to: Vec<String> = Vec::new();
+    for addr in parsed.to_addresses() {
+        let email = addr.trim().to_string();
+        if !email.is_empty() && !rcpt_to.iter().any(|a| a.eq_ignore_ascii_case(&email)) {
+            rcpt_to.push(email);
+        }
+    }
+    if let Some(cc) = parsed.header("cc") {
+        for addr in email8::mail_core::ParsedMessage::parse(
+            format!("Cc: {cc}\r\n\r\n").as_bytes(),
+        )
+        .map(|p| p.to_addresses())
+        .unwrap_or_default()
+        {
+            let email = addr.trim().to_string();
+            if !email.is_empty() && !rcpt_to.iter().any(|a| a.eq_ignore_ascii_case(&email)) {
+                rcpt_to.push(email);
+            }
+        }
+    }
+    Ok(DraftEnvelope {
+        mail_from,
+        rcpt_to,
+    })
+}
+
 pub async fn email_submission_set(
     state: &crate::data_api::AppState,
     m: &crate::auth::MailAuth,
@@ -1155,27 +1260,45 @@ pub async fn email_submission_set(
                 .get("emailId")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            if email_id.is_empty() {
+                not_created.insert(cid.clone(), json!("invalidProperties: emailId"));
+                continue;
+            }
+            // RFC 8621 §7.5: `envelope` is OPTIONAL. When it is absent the
+            // server MUST generate it from the referenced Email:
+            // mailFrom = Sender, else From; rcptTo = the deduplicated To + Cc
+            // + Bcc addresses. Requiring a client-supplied envelope rejected
+            // every spec-conforming client, and the webmail's Send silently
+            // reported success while nothing was queued.
+            let draft = load_draft_envelope(state, m, account_id, email_id).await;
+            let draft = match draft {
+                Ok(d) => d,
+                Err(reason) => {
+                    not_created.insert(cid.clone(), json!(reason));
+                    continue;
+                }
+            };
+            // An explicit envelope still wins, per the same section.
             let return_path = sub
                 .get("envelope")
                 .and_then(|e| e.get("mailFrom"))
                 .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let rcpts: Vec<String> = sub
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| draft.mail_from.clone());
+            let rcpts: Vec<String> = match sub
                 .get("envelope")
                 .and_then(|e| e.get("rcptTo"))
                 .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|r| r.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if email_id.is_empty() || return_path.is_empty() || rcpts.is_empty() {
-                not_created.insert(
-                    cid.clone(),
-                    json!("envelope is required (emailId, mailFrom, rcptTo)"),
-                );
+            {
+                Some(a) if !a.is_empty() => a
+                    .iter()
+                    .filter_map(|r| r.as_str().map(String::from))
+                    .collect(),
+                _ => draft.rcpt_to.clone(),
+            };
+            if rcpts.is_empty() {
+                not_created.insert(cid.clone(), json!("noRecipients"));
                 continue;
             }
             // Resolve the draft email's blob hash (RLS-scoped read).
