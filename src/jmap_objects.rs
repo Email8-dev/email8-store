@@ -731,9 +731,16 @@ pub async fn identity_get(
     let list: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let address: String = r.get("address");
             json!({
                 "id": r.get::<Uuid, _>("id").to_string(),
-                "address": r.get::<String, _>("address"),
+                // RFC 8622 §2.2 names the identity's address `email`. The
+                // column is `address` internally, so both keys are emitted:
+                // clients (and the JMAP conformance surface) read `email`,
+                // while anything already reading the column name keeps
+                // working.
+                "email": address,
+                "address": address,
                 "name": r.get::<Option<String>, _>("name"),
                 "replyTo": r.get::<Option<String>, _>("reply_to"),
                 "bccTo": r.get::<Option<String>, _>("bcc_to"),

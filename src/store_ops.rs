@@ -112,6 +112,7 @@ pub async fn provision_principal(
         Some(id) => {
             bind_account_context(conn, id).await?;
             bootstrap_mailboxes(conn, env_id, id).await?;
+            ensure_default_identity(conn, env_id, id, primary_address, display_name).await?;
             id
         }
         None => {
@@ -138,10 +139,45 @@ pub async fn provision_principal(
             .execute(&mut *conn)
             .await?;
             bootstrap_mailboxes(conn, env_id, id).await?;
+            ensure_default_identity(conn, env_id, id, primary_address, display_name).await?;
             id
         }
     };
     Ok(account_id)
+}
+
+/// Ensure the account has a send identity for its primary address.
+///
+/// `Identity/get` reads `email8.identities`, and that table was never
+/// populated: a freshly provisioned account reported zero identities, which
+/// leaves a JMAP client with no From address (and therefore nothing it may
+/// send as). Convergence, not duplication: re-provisioning an account that
+/// already has an identity for this address is a no-op.
+///
+/// Called after `bind_account_context`, so the `identities_tenant` policy
+/// admits the write in the provisioner's own transaction.
+async fn ensure_default_identity(
+    conn: &mut PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+    primary_address: &str,
+    display_name: Option<&str>,
+) -> StoreResult<()> {
+    sqlx::query(
+        r#"INSERT INTO email8.identities (env_id, account_id, address, name)
+           SELECT $1, $2, $3, $4
+            WHERE NOT EXISTS (
+                SELECT 1 FROM email8.identities
+                 WHERE env_id = $1 AND account_id = $2 AND lower(address) = lower($3)
+            )"#,
+    )
+    .bind(env_id)
+    .bind(account_id)
+    .bind(primary_address)
+    .bind(display_name)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Stamp the holder-tier account binding on the provision connection
