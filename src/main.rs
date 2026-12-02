@@ -40,6 +40,7 @@ mod sieve_filter;
 #[allow(dead_code)]
 mod storage_auth;
 mod store_ops;
+mod vacation;
 
 use utoipa::OpenApi;
 

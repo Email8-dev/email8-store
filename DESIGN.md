@@ -151,6 +151,8 @@ erDiagram
     principals ||--o{ identities : "sender identities"
     principals ||--o{ push_subscriptions : "push"
     principals ||--o{ sieve_scripts : "filters"
+    principals ||--|| vacation_responses : "autoresponder"
+    principals ||--o{ vacation_responders : "answered senders"
     mailboxes ||--o{ email_mailboxes : "membership"
     emails ||--o{ email_mailboxes : "in folder"
     emails }o--|| threads : "threaded"
@@ -191,6 +193,8 @@ erDiagram
 | `email8.identities` | PK(account,id), address, name, reply_to, bcc_to, signatures | account |
 | `email8.dnsbl_zones` | PK(env,zone), scopes, max_checks | env |
 | `email8.sieve_scripts` | PK(account,id), name UNIQUE(account,lower), blob_hash, is_active, size | account |
+| `email8.vacation_responses` | PK(account), is_enabled, from_date, to_date, subject, text_body, html_body - the one RFC 8621 §8 `singleton` object | account |
+| `email8.vacation_responders` | PK(account,sender), last_sent_at, send_count - RFC 3834 §5.2 per-sender rate limit on the autoresponder | account |
 | `email8.push_subscriptions` | PK(account,id), types SMALLINT[], endpoint, keys, verification_code, verified, expires_at | account |
 | `email8.calendars` / `calendar_events` / `addressbooks` / `contact_cards` / `file_nodes` | groupware objects; `calendar_events.uid` UNIQUE(account,uid); `contact_cards.emails` GIN; node_type CHECK(file,directory,symlink) | account |
 | `email8.sequences` | PK(account,kind), next_id | env |
@@ -218,7 +222,31 @@ JMAP methods: `Core/echo`; `Mailbox/get,set,changes`; `Email/get,query,
 set,changes`; `Thread/get,changes`; `Identity/get`; `Calendar/get`;
 `CalendarEvent/get`; `AddressBook/get`; `ContactCard/get`;
 `PushSubscription/get,set`; `EmailSubmission/set`;
-`VacationResponse/get` (stub shape).
+`VacationResponse/get,set` (the `singleton` object).
+
+### 4.1.1 Vacation response (RFC 8621 §8, RFC 3834)
+
+The account's autoresponder is the JMAP `VacationResponse` object: exactly
+one per account, id `singleton`, created on first read
+(`email8.vacation_responses`). `set` updates `isEnabled`, `fromDate`,
+`toDate`, `subject`, `textBody`, `htmlBody`; `create`/`destroy` answer
+`forbidden` because the object always exists and cannot be removed.
+
+Delivery applies it at ingest (`vacation.rs`):
+
+- The window bounds replies (`fromDate`/`toDate`).
+- Only a DEFAULT INBOX delivery is eligible. A message the account itself
+  filed elsewhere (the MTA's Sent copy, a JMAP create, an APPEND, a Sieve
+  `fileinto`) is never answered - the Sent copy of a reply would answer
+  itself.
+- RFC 3834 §5.1 guards: never answer an `Auto-Submitted` value other than
+  `no`, a mailing-list/bulk marker, a DSN or an MDN, or a null return path.
+- RFC 3834 §5.2 / RFC 5230 §4.2: one reply per (account, sender) per
+  window, recorded in `email8.vacation_responders`.
+
+The reply is rendered by `compose` and queued through the MTA
+`/v1/internal/submit` with a null return path, exactly like a Sieve
+`redirect`.
 
 ### 4.2 Internal data API (cert/gated M2M)
 
@@ -396,7 +424,6 @@ graph TD
 
 ## 10. Open Questions
 
-- VacationResponse activation semantics (get-only stub today).
 - Blob GC scheduling policy (reference ledger exists; reclamation
   cadence is platform-level).
 - Cross-env ACL grants (future business requirement if any).

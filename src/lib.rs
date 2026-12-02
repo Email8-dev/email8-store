@@ -21,3 +21,4 @@ pub mod server;
 pub mod sieve_filter;
 pub mod storage_auth;
 pub mod store_ops;
+pub mod vacation;

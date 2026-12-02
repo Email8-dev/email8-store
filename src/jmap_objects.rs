@@ -1530,3 +1530,248 @@ pub async fn push_subscription_set(
 
     Ok(serde_json::json!({ "created": created, "updated": {}, "notFound": not_found }))
 }
+
+// ── Vacation response (JMAP VacationResponse, RFC 8621 §8) ───────────────
+
+/// The id RFC 8621 §8 fixes for the one VacationResponse object.
+pub const VACATION_SINGLETON_ID: &str = "singleton";
+
+/// Load the account's VacationResponse row, creating the default one on
+/// first use.
+///
+/// RFC 8621 §8.1: "There MUST only be exactly one VacationResponse object
+/// in an account. It MUST have the id `singleton`." The object therefore
+/// always exists; an empty `list` is a protocol violation, not an "unset"
+/// state. Creating the row lazily on read keeps account provisioning
+/// untouched and still guarantees the object is present from the very
+/// first call (an autoresponder that was never configured is simply
+/// `isEnabled: false`).
+async fn vacation_row(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+) -> Result<sqlx::postgres::PgRow, StoreOpError> {
+    sqlx::query(
+        "INSERT INTO email8.vacation_responses (env_id, account_id) \
+         VALUES ($1, $2) ON CONFLICT (account_id) DO NOTHING",
+    )
+    .bind(env_id)
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await?;
+    let row = sqlx::query(
+        "SELECT is_enabled, from_date, to_date, subject, text_body, html_body \
+         FROM email8.vacation_responses WHERE env_id = $1 AND account_id = $2",
+    )
+    .bind(env_id)
+    .bind(account_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(row)
+}
+
+/// `VacationResponse/get` - always the single `singleton` object.
+pub async fn vacation_response_get(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+    args: &Value,
+) -> Result<Value, StoreOpError> {
+    let row = vacation_row(conn, env_id, account_id).await?;
+    let object = serde_json::json!({
+        "id": VACATION_SINGLETON_ID,
+        "isEnabled": row.get::<bool, _>("is_enabled"),
+        "fromDate": row
+            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("from_date")
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "toDate": row
+            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("to_date")
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "subject": row.get::<Option<String>, _>("subject"),
+        "textBody": row.get::<Option<String>, _>("text_body"),
+        "htmlBody": row.get::<Option<String>, _>("html_body"),
+    });
+    // `ids: null` (or absent) means "all", which for a singleton is itself.
+    let wanted = match args.get("ids") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(list)) => list
+            .iter()
+            .any(|i| i.as_str() == Some(VACATION_SINGLETON_ID)),
+        Some(_) => true,
+    };
+    let (list, not_found) = if wanted {
+        (vec![object], Vec::<String>::new())
+    } else {
+        (
+            Vec::new(),
+            vec![VACATION_SINGLETON_ID.to_string()],
+        )
+    };
+    Ok(serde_json::json!({ "list": list, "notFound": not_found }))
+}
+
+/// `VacationResponse/set` - update the singleton (RFC 8621 §8.2).
+///
+/// Creation and destruction are refused: the object always exists and
+/// cannot be removed, so `create`/`destroy` answer `forbidden` per RFC 8620
+/// §5.3 (the standard SetError for an operation the server does not allow
+/// on that object).
+pub async fn vacation_response_set(
+    conn: &mut sqlx::PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+    args: &Value,
+) -> Result<Value, StoreOpError> {
+    vacation_row(conn, env_id, account_id).await?;
+    let mut updated = serde_json::Map::new();
+    let mut not_updated = serde_json::Map::new();
+
+    if let Some(patches) = args.get("update").and_then(|v| v.as_object()) {
+        for (id, patch) in patches {
+            if id != VACATION_SINGLETON_ID {
+                not_updated.insert(
+                    id.clone(),
+                    json!({ "type": "notFound" }),
+                );
+                continue;
+            }
+            let Some(patch) = patch.as_object() else {
+                not_updated.insert(
+                    id.clone(),
+                    json!({ "type": "invalidProperties", "description": "update must be an object" }),
+                );
+                continue;
+            };
+            // Parse every present property BEFORE writing, so a bad value
+            // cannot leave the singleton half-applied (RFC 8620 §5.3: an
+            // update is atomic).
+            let mut bad: Vec<String> = Vec::new();
+            let mut is_enabled: Option<bool> = None;
+            let mut from_date: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
+            let mut to_date: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
+            let mut subject: Option<Option<String>> = None;
+            let mut text_body: Option<Option<String>> = None;
+            let mut html_body: Option<Option<String>> = None;
+            for (key, value) in patch {
+                match key.as_str() {
+                    "isEnabled" => match value.as_bool() {
+                        Some(b) => is_enabled = Some(b),
+                        None => bad.push(key.clone()),
+                    },
+                    "fromDate" => match rfc3339_or_null(value) {
+                        Some(d) => from_date = Some(d),
+                        None => bad.push(key.clone()),
+                    },
+                    "toDate" => match rfc3339_or_null(value) {
+                        Some(d) => to_date = Some(d),
+                        None => bad.push(key.clone()),
+                    },
+                    "subject" => match text_or_null(value) {
+                        Some(s) => subject = Some(s),
+                        None => bad.push(key.clone()),
+                    },
+                    "textBody" => match text_or_null(value) {
+                        Some(s) => text_body = Some(s),
+                        None => bad.push(key.clone()),
+                    },
+                    "htmlBody" => match text_or_null(value) {
+                        Some(s) => html_body = Some(s),
+                        None => bad.push(key.clone()),
+                    },
+                    // `id` is immutable; any other property (including the
+                    // RFC 8620 `keyword`/`mailboxIds` style extensions) is
+                    // not part of the object.
+                    "id" => {}
+                    other => bad.push(other.to_string()),
+                }
+            }
+            if !bad.is_empty() {
+                bad.sort();
+                bad.dedup();
+                not_updated.insert(
+                    id.clone(),
+                    json!({ "type": "invalidProperties", "properties": bad }),
+                );
+                continue;
+            }
+            sqlx::query(
+                "UPDATE email8.vacation_responses SET \
+                    is_enabled = COALESCE($3, is_enabled), \
+                    from_date  = CASE WHEN $4 THEN $5 ELSE from_date END, \
+                    to_date    = CASE WHEN $6 THEN $7 ELSE to_date END, \
+                    subject    = CASE WHEN $8 THEN $9 ELSE subject END, \
+                    text_body  = CASE WHEN $10 THEN $11 ELSE text_body END, \
+                    html_body  = CASE WHEN $12 THEN $13 ELSE html_body END, \
+                    updated_at = now() \
+                 WHERE env_id = $1 AND account_id = $2",
+            )
+            .bind(env_id)
+            .bind(account_id)
+            .bind(is_enabled)
+            .bind(from_date.is_some())
+            .bind(from_date.flatten())
+            .bind(to_date.is_some())
+            .bind(to_date.flatten())
+            .bind(subject.is_some())
+            .bind(subject.flatten())
+            .bind(text_body.is_some())
+            .bind(text_body.flatten())
+            .bind(html_body.is_some())
+            .bind(html_body.flatten())
+            .execute(&mut *conn)
+            .await?;
+            updated.insert(id.clone(), Value::Null);
+        }
+    }
+
+    let forbidden = |args: &Value, key: &str, out: &mut serde_json::Map<String, Value>| {
+        if let Some(map) = args.get(key).and_then(|v| v.as_object()) {
+            for id in map.keys() {
+                out.insert(id.clone(), json!({ "type": "forbidden" }));
+            }
+        }
+        if let Some(list) = args.get(key).and_then(|v| v.as_array()) {
+            for id in list {
+                if let Some(id) = id.as_str() {
+                    out.insert(id.to_string(), json!({ "type": "forbidden" }));
+                }
+            }
+        }
+    };
+    let mut not_created = serde_json::Map::new();
+    let mut not_destroyed = serde_json::Map::new();
+    forbidden(args, "create", &mut not_created);
+    forbidden(args, "destroy", &mut not_destroyed);
+
+    Ok(json!({
+        "created": {},
+        "updated": updated,
+        "destroyed": [],
+        "notCreated": not_created,
+        "notUpdated": not_updated,
+        "notDestroyed": not_destroyed,
+    }))
+}
+
+/// `Some(Some(date))` for a good timestamp, `Some(None)` for an explicit
+/// null (clear the field), `None` when the value is not a UTCDate.
+fn rfc3339_or_null(
+    value: &Value,
+) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+    match value {
+        Value::Null => Some(None),
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| Some(d.with_timezone(&chrono::Utc))),
+        _ => None,
+    }
+}
+
+/// Same three-way shape as [`rfc3339_or_null`] for nullable strings.
+fn text_or_null(value: &Value) -> Option<Option<String>> {
+    match value {
+        Value::Null => Some(None),
+        Value::String(s) => Some(Some(s.clone())),
+        _ => None,
+    }
+}

@@ -591,6 +591,23 @@ pub async fn ingest_email(
         .await?;
     }
 
+    // Autoresponder (RFC 8621 §8 + RFC 3834). Deliberately narrow: only a
+    // DEFAULT INBOX delivery may be answered. A message the account itself
+    // filed somewhere else - the MTA's Sent copy, a JMAP create, an APPEND,
+    // a Sieve `fileinto` - is not inbound mail to this account, and
+    // answering one is a self-answering loop: the Sent copy of the vacation
+    // reply would answer itself. A spam-scored, discarded or rejected
+    // message is never answered either.
+    let vacation_reply = if !spam
+        && !drop_silently
+        && target_mailboxes.is_empty()
+        && mailboxes == vec![inbox_id]
+    {
+        crate::vacation::plan_reply(conn, env_id, account_id, &parsed, raw).await?
+    } else {
+        None
+    };
+
     Ok(IngestOutcome {
         email_id,
         thread_id,
@@ -603,6 +620,7 @@ pub async fn ingest_email(
         imip_method,
         imip_uid,
         redirect_to,
+        vacation_reply,
     })
 }
 
@@ -628,6 +646,90 @@ pub struct IngestOutcome {
     /// emits `email8:sieve:redirect` so the MTA forwards the copy - the
     /// Store files mail, it does not speak SMTP.
     pub redirect_to: Option<String>,
+    /// The account's VacationResponse applies to this message
+    /// (RFC 8621 §8 autoresponder): the ingest endpoint renders the
+    /// reply and queues it through `/v1/internal/submit`.
+    pub vacation_reply: Option<VacationReply>,
+}
+
+/// The autoresponder decision for one delivered message.
+#[derive(Debug, Clone)]
+pub struct VacationReply {
+    /// Envelope sender to answer, and the address the reply appears to
+    /// come from (the recipient's own address).
+    pub to: String,
+    pub from: String,
+    pub subject: String,
+    pub text_body: String,
+    pub html_body: Option<String>,
+}
+
+impl VacationReply {
+    /// The reply body to send.
+    ///
+    /// RFC 8621 §8 makes `textBody` the fallback for `htmlBody` and vice
+    /// versa, so a configured HTML body with no plain-text one still yields
+    /// a usable message. [`crate::compose`] renders a `text/plain` body, so
+    /// the HTML alternative is only reduced to the plain part here rather
+    /// than emitted as markup the recipient's client would show verbatim.
+    pub fn body(&self) -> String {
+        if !self.text_body.trim().is_empty() {
+            return self.text_body.clone();
+        }
+        match self.html_body.as_deref().map(str::trim) {
+            Some(html) if !html.is_empty() => html_to_text(html),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Reduce an HTML body to its visible text (the RFC 8621 §8 fallback).
+///
+/// Deliberately small: this is the autoresponder's last-resort body, and the
+/// only markup that matters is "do not send tags to the recipient". Script
+/// and style CONTENT is dropped along with their tags - echoing CSS into a
+/// plain-text mail is noise, and the markup itself is what must not leak.
+fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        // A skipped element's CONTENT goes with its tags.
+        let skip = ["script", "style"]
+            .into_iter()
+            .find(|tag| lower[i..].starts_with(&format!("<{tag}")));
+        if let Some(tag) = skip {
+            match lower[i..].find(&format!("</{tag}>")) {
+                Some(end) => {
+                    i += end + tag.len() + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        match html[i..].find('<') {
+            Some(open) => {
+                out.push_str(&html[i..i + open]);
+                match html[i + open..].find('>') {
+                    Some(close) => i += open + close + 1,
+                    None => break,
+                }
+            }
+            None => {
+                out.push_str(&html[i..]);
+                break;
+            }
+        }
+    }
+    // Entities that would otherwise read as markup artifacts.
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ── Changelog queries ─────────────────────────────────────────────────────

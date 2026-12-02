@@ -320,6 +320,12 @@ const SQL_2_OUTBOX: &str = include_str!("../sql/outbox.sql");
 /// to Sys `POST /v1/audit`.
 const SQL_3_AUDIT: &str = include_str!("../sql/audit.sql");
 
+/// v5: the JMAP VacationResponse configuration plus the RFC 3834 §5.2
+/// per-sender responder ledger (sql/vacation.sql) - the autoresponder
+/// surface is part of the vertical's JMAP contract, not an optional
+/// extension.
+const SQL_5_VACATION: &str = include_str!("../sql/vacation.sql");
+
 fn openapi_spec() -> serde_json::Value {
     // Portable stub when #[path]-included from tests (POLICY-7): the real
     // derive lives in the crate's openapi module, which tests don't link.
@@ -364,6 +370,11 @@ pub fn print(section: Option<String>) -> anyhow::Result<()> {
                 version: 4,
                 name: "audit",
                 sql: SQL_3_AUDIT,
+            },
+            SqlMigration {
+                version: 5,
+                name: "vacation",
+                sql: SQL_5_VACATION,
             },
         ],
         audit_findings: None,

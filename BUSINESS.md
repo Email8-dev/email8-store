@@ -93,9 +93,9 @@ data**. It delivers:
 | Core + mail methods | `Core/echo`; `Mailbox/get,set,changes`; `Email/get,query,set,changes`; `Thread/get,changes`; `Identity/get` |
 | Push subscriptions | `PushSubscription/get,set` manage per-account push endpoints |
 | Submission | `EmailSubmission/set` stores the message then proxies to MTA `/v1/internal/submit` |
-| Vacation | `VacationResponse/get` shape available |
+| Vacation | `VacationResponse/get,set` on the `singleton` object; activation applies RFC 3834 loop guards and per-sender rate limiting |
 | Groupware | `Calendar/get`, `CalendarEvent/get`, `AddressBook/get`, `ContactCard/get` |
-| Session | `GET /jmap/session` advertises capabilities (`core, mail, submission, vacationresponse, sieve, blob, quota`) and endpoint URLs |
+| Session | `GET /jmap/session` advertises capabilities (`core, mail, submission, vacationresponse, calendars, contacts, sieve, blob, quota`) and endpoint URLs |
 | Blobs | `POST /jmap/upload/{account}` uploads; `GET /jmap/download/{account}/{blob}/{name}` downloads with quota verdicts |
 | Push transports | `GET /jmap/eventsource` (SSE, 1 Hz changelog poll → `event: state`) and `GET /jmap/ws` (RFC 8887 with 30 s StateChange push) |
 
@@ -232,8 +232,6 @@ data**. It delivers:
 
 ## 10. Open Business Questions
 
-- VacationResponse is currently a get-only shape - activation rules
-  (auto-reply generation) are a future business decision.
 - File-node (WebDAV) quotas and per-collection sharing UX details.
 - Cross-env mailbox sharing (today sharing is intra-env).
 

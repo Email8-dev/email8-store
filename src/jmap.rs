@@ -99,6 +99,13 @@ pub async fn session(
         jmap::urn::MAIL: {},
         jmap::urn::SUBMISSION: {},
         jmap::urn::VACATION_RESPONSE: {},
+        // The groupware surface this server actually implements. RFC 8621
+        // §1.4 makes the capability strings the CLIENT's discovery path: a
+        // client must not call Calendar/CalendarEvent or AddressBook/
+        // ContactCard unless the type's URI is advertised here, so omitting
+        // them hid working data behind a missing advert.
+        jmap::urn::CALENDARS: {},
+        jmap::urn::CONTACTS: {},
         jmap::urn::SIEVE: {},
         jmap::urn::BLOB: {},
         jmap::urn::QUOTA: {},
@@ -193,8 +200,8 @@ pub async fn api(
     Ok(Json(resp.to_json()).into_response())
 }
 
-/// Method dispatch - P1 surface: Core/echo, Mailbox/Email get+changes+set
-/// basics, Blob upload/download, Vacation/Vacancy get stubs.
+/// Method dispatch - Core/echo, Mailbox/Email get+changes+set basics, Blob
+/// upload/download, VacationResponse get+set, groupware objects.
 async fn dispatch(
     state: &AppState,
     m: &auth::MailAuth,
@@ -324,8 +331,28 @@ async fn dispatch(
             v
         }
         ("VacationResponse", "get") => {
+            let v = crate::jmap_objects::vacation_response_get(
+                &mut tx,
+                m.env_id(),
+                account_id,
+                &args,
+            )
+            .await
+            .map_err(err_string);
             let _ = tx.commit().await;
-            Ok(json!({"list": [], "state": "0", "notFound": []}))
+            v
+        }
+        ("VacationResponse", "set") => {
+            let v = crate::jmap_objects::vacation_response_set(
+                &mut tx,
+                m.env_id(),
+                account_id,
+                &args,
+            )
+            .await
+            .map_err(err_string);
+            let _ = tx.commit().await;
+            v
         }
         _ => {
             let _ = tx.commit().await;
