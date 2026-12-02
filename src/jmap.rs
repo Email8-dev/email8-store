@@ -255,7 +255,7 @@ async fn dispatch(
             v
         }
         ("Email", "set") => {
-            let v = crate::jmap_objects::email_set(&mut tx, account_id, &args)
+            let v = crate::jmap_objects::email_set(state, m, &mut tx, account_id, &args)
                 .await
                 .map_err(err_string);
             let _ = tx.commit().await;

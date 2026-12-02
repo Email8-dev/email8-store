@@ -238,6 +238,10 @@ pub async fn email_query(
     let mut clauses: Vec<String> = Vec::new();
     let mut binds: Vec<Value> = Vec::new();
     let mut n = 1;
+    // A DESTROYED email is tombstoned (`deleted_at`), not physically
+    // removed - every query must exclude it or a destroyed draft keeps
+    // showing up in its mailbox (RFC 8620 §5.3 destroy semantics).
+    clauses.push("deleted_at IS NULL".to_string());
     if let Some(mailbox) = filter.get("inMailbox").and_then(|v| v.as_str()) {
         n += 1;
         clauses.push(format!(
@@ -386,10 +390,16 @@ pub fn parse_headers(raw: &[u8]) -> Option<ParsedMessage> {
 
 // ── JMAP set methods (RFC 8620 §5.3) ─────────────────────────────────────
 
-/// `Email/set` - update (keywords) / destroy. Creation flows through
-/// the ingest API (APPEND / SMTP), not through Email/set (RFC 8620
-/// §5.3: only the blob upload path can mint an email).
+/// `Email/set` - create / update (keywords) / destroy.
+///
+/// Creation is how a JMAP client composes mail: the request carries the
+/// addresses, subject and body text, and Store renders the RFC 5322 bytes,
+/// persists them as a blob and files the message through the same ingest
+/// path SMTP/APPEND use - so every reader (IMAP FETCH, POP3 RETR, the
+/// webmail) sees one consistent corpus.
 pub async fn email_set(
+    state: &crate::data_api::AppState,
+    m: &crate::auth::MailAuth,
     conn: &mut sqlx::PgConnection,
     account_id: Uuid,
     args: &Value,
@@ -399,14 +409,30 @@ pub async fn email_set(
         .and_then(|v| v.as_str())
         .unwrap_or("0");
     let _ = old_state;
-    // Email creation flows through the ingest API (APPEND / SMTP);
-    // Email/set's create map is always empty per RFC 8620 §5.3.
-    let created = json!({});
+    let mut created = serde_json::Map::new();
+    let mut not_created: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut updated: Vec<String> = Vec::new();
     let mut destroyed: Vec<String> = Vec::new();
-    let not_created = json!({});
     let mut not_updated = json!({});
     let mut not_destroyed = json!({});
+
+    // Create path - render, persist the blob, then ingest exactly as SMTP
+    // delivery would (one code path, one set of invariants).
+    if let Some(creates) = args.get("create").and_then(|v| v.as_object()) {
+        for (cid, spec) in creates {
+            match email_create_one(state, m, conn, account_id, spec).await {
+                Ok(email_id) => {
+                    created.insert(
+                        cid.clone(),
+                        json!({ "id": email_id.to_string(), "blobId": email_id.to_string() }),
+                    );
+                }
+                Err(e) => {
+                    not_created.insert(cid.clone(), json!(e.to_string()));
+                }
+            }
+        }
+    }
 
     // Update path - keywords / mailboxIds today.
     if let Some(updates) = args.get("update").and_then(|v| v.as_object()) {
@@ -480,6 +506,162 @@ pub async fn email_set(
         "notUpdated": not_updated,
         "notDestroyed": not_destroyed,
     }))
+}
+
+/// Read one address list from a JMAP Email/set `create` object.
+fn addresses_of(spec: &Value, field: &str) -> Vec<crate::compose::Address> {
+    spec.get(field)
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let email = a.get("email").and_then(|v| v.as_str())?.trim();
+                    if email.is_empty() {
+                        return None;
+                    }
+                    Some(crate::compose::Address {
+                        email: email.to_string(),
+                        name: a.get("name").and_then(|v| v.as_str()).map(String::from),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text body of a create object: `bodyValues` first (what JMAP clients
+/// send), then `textBody`, then a plain `body` string.
+fn body_text_of(spec: &Value) -> String {
+    if let Some(values) = spec.get("bodyValues").and_then(|v| v.as_object()) {
+        let mut parts: Vec<String> = Vec::new();
+        for v in values.values() {
+            if let Some(s) = v.get("value").and_then(|x| x.as_str()) {
+                parts.push(s.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("");
+        }
+    }
+    if let Some(s) = spec.get("textBody").and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    spec.get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Create one email: render RFC 5322, persist the blob, ingest.
+async fn email_create_one(
+    state: &crate::data_api::AppState,
+    m: &crate::auth::MailAuth,
+    conn: &mut sqlx::PgConnection,
+    account_id: Uuid,
+    spec: &Value,
+) -> Result<Uuid, StoreOpError> {
+    let from = addresses_of(spec, "from");
+    let to = addresses_of(spec, "to");
+    let cc = addresses_of(spec, "cc");
+    let bcc = addresses_of(spec, "bcc");
+    let reply_to = addresses_of(spec, "replyTo");
+    if from.is_empty() || (to.is_empty() && cc.is_empty() && bcc.is_empty()) {
+        return Err(StoreOpError::Conflict);
+    }
+
+    let message = crate::compose::ComposeMessage {
+        from,
+        to,
+        cc,
+        bcc,
+        reply_to,
+        subject: spec
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        body: body_text_of(spec),
+        message_id: spec
+            .get("messageId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        in_reply_to: spec
+            .get("inReplyTo")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        references: spec
+            .get("references")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+    };
+    let raw = message.render(chrono::Utc::now());
+
+    // Persist the blob first: ingest links it, and a failure here must not
+    // leave an email row pointing at bytes that do not exist.
+    let hash = blake3::hash(&raw).to_hex().to_string();
+    let storage = crate::storage_auth::storage_client(
+        &state.pool,
+        &state.config.sentin8_storage_url,
+        &["sentin8:storage:env:write"],
+    )
+    .await
+    .map_err(|_| StoreOpError::Conflict)?;
+    storage
+        .put(
+            "",
+            "",
+            &format!("email8/blobs/{hash}"),
+            "message/rfc822",
+            raw.clone(),
+        )
+        .await
+        .map_err(|_| StoreOpError::Conflict)?;
+
+    // Target mailboxes: the create object's mailboxIds, else the default.
+    let target: Vec<Uuid> = spec
+        .get("mailboxIds")
+        .and_then(|v| v.as_object())
+        .map(|ids| {
+            ids.iter()
+                .filter(|(_, on)| on.as_bool().unwrap_or(false))
+                .filter_map(|(k, _)| Uuid::parse_str(k).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let outcome = crate::store_ops::ingest_email(
+        conn,
+        m.env_id(),
+        account_id,
+        &raw,
+        &hash,
+        "jmap",
+        None,
+        &target,
+    )
+    .await?;
+
+    // A draft stays a draft: `$draft` is set when the client asked for it.
+    if spec
+        .get("keywords")
+        .and_then(|v| v.get("$draft"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let _ = sqlx::query(
+            "UPDATE email8.emails SET keywords = array_append(keywords, '$draft') \
+             WHERE account_id = $1 AND id = $2 AND NOT ('$draft' = ANY(keywords))",
+        )
+        .bind(account_id)
+        .bind(outcome.email_id)
+        .execute(&mut *conn)
+        .await;
+    }
+
+    Ok(outcome.email_id)
 }
 
 /// Apply one Email/set patch (keywords / mailboxIds).
@@ -993,10 +1175,36 @@ pub async fn email_submission_set(
                 continue;
             }
             // Resolve the draft email's blob hash (RLS-scoped read).
+            //
+            // The connection needs the SAME tenant context the request path
+            // stamps, and it must be stamped inside a transaction that the
+            // read shares: `sentin8_set_tenant_context` sets its GUCs with
+            // `is_local => true`, so a bare 1-arg call on a pooled connection
+            // left every lookup empty and the submission answered
+            // `emailNotFound` for a draft that existed.
             let mut conn = state.pool.acquire().await.map_err(|e| e.to_string())?;
-            let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-                .bind(m.env_id())
-                .execute(&mut *conn)
+            use sqlx::Acquire as _;
+            let mut tx = conn.begin().await.map_err(|e| e.to_string())?;
+            let _ = sqlx::query(
+                "SELECT sentin8_set_tenant_context($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(m.env_id())
+            .bind(&m.auth.claims.sub)
+            .bind(&m.auth.claims.token_tp)
+            .bind(&m.auth.claims.scope)
+            .bind(m.auth.is_platform_admin())
+            .bind(false)
+            .bind(m.auth.claims.is_env_admin())
+            .bind(Uuid::parse_str(&m.auth.claims.sub).ok())
+            .execute(&mut *tx)
+            .await;
+            // The `emails` policy admits the row on
+            // `account_id = sentin8_current_account_id()` as well, so the
+            // holder binding has to be stamped too - the tenant context alone
+            // left it NULL and the lookup still returned nothing.
+            let _ = sqlx::query("SELECT set_config('app.account_id', $1::text, true)")
+                .bind(account_id.to_string())
+                .execute(&mut *tx)
                 .await;
             let email_pk: Uuid = match Uuid::parse_str(email_id) {
                 Ok(v) => v,
@@ -1010,16 +1218,23 @@ pub async fn email_submission_set(
             )
             .bind(account_id)
             .bind(email_pk)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+            let _ = tx.commit().await;
             let Some(blob_hash) = blob else {
                 not_created.insert(cid.clone(), json!("emailNotFound"));
                 continue;
             };
-            // Proxy to Mta with the service token (Mta re-verifies the
-            // user scope + env binding from its own check).
-            let token = std::env::var("EMAIL8_STORE_TOKEN").unwrap_or_default();
+            // Proxy to Mta. Mta RE-VERIFIES the caller's token and its
+            // `email8:submission:send` scope, so the USER's bearer is what
+            // must travel - a store service token is refused ("expected
+            // Bearer token" / a missing scope).
+            let caller_token = m
+                .raw_token
+                .clone()
+                .or_else(|| std::env::var("EMAIL8_STORE_TOKEN").ok().filter(|t| !t.is_empty()))
+                .unwrap_or_default();
             let client = reqwest::Client::new();
             let url = format!(
                 "{}/v1/internal/submit",
@@ -1027,7 +1242,7 @@ pub async fn email_submission_set(
             );
             let resp = client
                 .post(&url)
-                .bearer_auth(token)
+                .bearer_auth(caller_token)
                 .json(&json!({
                     "env_id": m.env_id(),
                     "account_id": account_id,
@@ -1105,16 +1320,22 @@ async fn chain_update_email(
         .await
         .map_err(|e| e.to_string())?;
     // The changelog 'updated' entry keeps SSE/push consumers in sync.
-    let _ = sqlx::query(
-        "INSERT INTO email8.changelog \
-            (env_id, account_id, change_type, collection, record_id) \
-         VALUES ($1, $2, 'updated', 1, $3)",
+    // The table requires (change_id, changes) - a partial insert violates
+    // NOT NULL and silently failed, so push consumers never saw the change.
+    let change = crate::store_ops::next_change_id(&mut conn, account_id, Collection::Email).await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO email8.changelog (account_id, env_id, collection, change_id, changes) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
     )
-    .bind(m.env_id())
     .bind(account_id)
-    .bind(email_id)
+    .bind(m.env_id())
+    .bind(Collection::Email as u16 as i16)
+    .bind(change)
+    .bind(serde_json::json!([{"op": "upd", "id": email_id.to_string()}]))
     .execute(&mut *conn)
-    .await;
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1127,8 +1348,25 @@ async fn chain_destroy_email(
     email_id: Uuid,
 ) -> Result<(), String> {
     let mut tx = state.pool.begin().await.map_err(|e| e.to_string())?;
-    let _ = sqlx::query("SELECT sentin8_set_tenant_context($1)")
-        .bind(m.env_id())
+    // Full tenant context + the holder binding, in the SAME transaction as
+    // the writes: the GUCs are `is_local`, so a 1-arg stamp on a separate
+    // statement left the policy with no account and every delete matched
+    // zero rows (the submitted draft stayed in Drafts).
+    let _ = sqlx::query(
+        "SELECT sentin8_set_tenant_context($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(m.env_id())
+    .bind(&m.auth.claims.sub)
+    .bind(&m.auth.claims.token_tp)
+    .bind(&m.auth.claims.scope)
+    .bind(m.auth.is_platform_admin())
+    .bind(false)
+    .bind(m.auth.claims.is_env_admin())
+    .bind(Uuid::parse_str(&m.auth.claims.sub).ok())
+    .execute(&mut *tx)
+    .await;
+    let _ = sqlx::query("SELECT set_config('app.account_id', $1::text, true)")
+        .bind(account_id.to_string())
         .execute(&mut *tx)
         .await;
     sqlx::query("DELETE FROM email8.email_mailboxes WHERE account_id = $1 AND email_id = $2")
@@ -1143,14 +1381,18 @@ async fn chain_destroy_email(
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    let change = crate::store_ops::next_change_id(&mut tx, account_id, Collection::Email)
+        .await
+        .map_err(|e| e.to_string())?;
     sqlx::query(
-        "INSERT INTO email8.changelog \
-            (env_id, account_id, change_type, collection, record_id) \
-         VALUES ($1, $2, 'destroyed', 1, $3)",
+        "INSERT INTO email8.changelog (account_id, env_id, collection, change_id, changes) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
     )
-    .bind(m.env_id())
     .bind(account_id)
-    .bind(email_id)
+    .bind(m.env_id())
+    .bind(Collection::Email as u16 as i16)
+    .bind(change)
+    .bind(serde_json::json!([{"op": "destroyed", "id": email_id.to_string()}]))
     .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;

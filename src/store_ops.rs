@@ -67,7 +67,7 @@ pub async fn allocate_ids(
 }
 
 /// The next change id for (account, collection) - allocates one.
-async fn next_change_id(
+pub(crate) async fn next_change_id(
     conn: &mut PgConnection,
     account_id: Uuid,
     collection: Collection,

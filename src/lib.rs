@@ -8,6 +8,7 @@
 pub mod admin_data;
 pub mod admin_ui;
 pub mod auth;
+pub mod compose;
 pub mod config;
 pub mod data_api;
 pub mod event_consumer;

@@ -19,6 +19,8 @@ mod admin_ui;
 #[allow(dead_code)]
 mod auth;
 #[allow(dead_code)]
+mod compose;
+#[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
 mod data_api;

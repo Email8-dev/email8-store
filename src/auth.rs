@@ -27,6 +27,11 @@ pub struct MailAuth {
     /// `principals.id` for (env_id, auth sub). 0 = none (the user
     /// has no mailbox in this env yet).
     pub account_id: Uuid,
+    /// The caller's raw bearer token, when the request authenticated with
+    /// one. Needed to FORWARD the call to a peer service that re-verifies
+    /// the user's own scopes (the MTA submission gate) - a service token
+    /// would carry the wrong subject. `None` on the certificate path.
+    pub raw_token: Option<String>,
 }
 
 impl MailAuth {
@@ -82,6 +87,11 @@ pub async fn require_mail_auth(
     Ok(MailAuth {
         auth,
         account_id: Uuid::nil(),
+        raw_token: headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+            .map(|s| s.trim().to_string()),
     })
 }
 
@@ -121,6 +131,8 @@ async fn require_workload_auth(
     Ok(Some(MailAuth {
         auth,
         account_id: Uuid::nil(),
+        // Certificate path: no bearer to forward.
+        raw_token: None,
     }))
 }
 
