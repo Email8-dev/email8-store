@@ -145,6 +145,7 @@ pub async fn provision_principal(
             bind_account_context(conn, id).await?;
             bootstrap_mailboxes(conn, env_id, id).await?;
             ensure_default_identity(conn, env_id, id, primary_address, display_name).await?;
+            ensure_default_collections(conn, env_id, id).await?;
             id
         }
         None => {
@@ -172,6 +173,7 @@ pub async fn provision_principal(
             .await?;
             bootstrap_mailboxes(conn, env_id, id).await?;
             ensure_default_identity(conn, env_id, id, primary_address, display_name).await?;
+            ensure_default_collections(conn, env_id, id).await?;
             id
         }
     };
@@ -207,6 +209,47 @@ async fn ensure_default_identity(
     .bind(account_id)
     .bind(primary_address)
     .bind(display_name)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Ensure the account has a default calendar AND address book.
+///
+/// `CalendarEvent/get` and `ContactCard/get` read `email8.calendars` /
+/// `email8.addressbooks`, and NEITHER table was ever populated: a freshly
+/// provisioned account reported zero calendars, so a delivered iMIP invite
+/// (RFC 6047) had nowhere to be filed and was silently dropped - every
+/// meeting invitation was lost (GRP-06). Convergence, not duplication:
+/// re-provisioning an account that already has one is a no-op.
+///
+/// Called after `bind_account_context`, so the holder-tier policies admit
+/// the writes in the provisioner's own transaction.
+async fn ensure_default_collections(
+    conn: &mut PgConnection,
+    env_id: Uuid,
+    account_id: Uuid,
+) -> StoreResult<()> {
+    sqlx::query(
+        r#"INSERT INTO email8.calendars (env_id, account_id, name, sort_order)
+           SELECT $1, $2, 'Default', 0
+            WHERE NOT EXISTS (
+                SELECT 1 FROM email8.calendars WHERE env_id = $1 AND account_id = $2
+            )"#,
+    )
+    .bind(env_id)
+    .bind(account_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO email8.addressbooks (env_id, account_id, name)
+           SELECT $1, $2, 'Default'
+            WHERE NOT EXISTS (
+                SELECT 1 FROM email8.addressbooks WHERE env_id = $1 AND account_id = $2
+            )"#,
+    )
+    .bind(env_id)
+    .bind(account_id)
     .execute(&mut *conn)
     .await?;
     Ok(())

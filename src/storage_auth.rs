@@ -12,6 +12,33 @@
 //! in the TLS handshake - Storage's TLS layer authenticates it and the
 //! registry map authorizes the scopes. No M2M token exists on this path.
 
+/// A **certificate-presenting** HTTP client for the MTA's internal API
+/// (the store's own `email8:store` workload identity - CERTFREE-4V). The
+/// MTA's TLS layer authenticates the handshake and its internal-API gate
+/// resolves the workload against the registry map; no bearer is attached.
+///
+/// This is the credential a Sieve `redirect` rides: the account's filter
+/// decided to forward, and the Store is the only party that can speak for
+/// it (there is no user request in flight at delivery time).
+///
+/// # Errors
+/// Returns the certificate-ensure or transport-build failure.
+pub async fn internal_http_client(_pool: &sqlx::PgPool) -> anyhow::Result<reqwest::Client> {
+    let issuer = std::env::var("SENTIN8_AUTH_ISSUER")
+        .unwrap_or_else(|_| sentin8::config::Sentin8Config::from_env().sentin8_auth_issuer());
+    let ca_cert_path = sentin8::auth::m2m::platform_ca_path();
+    let cert =
+        sentin8::auth::m2m::ensure_workload_certificate(&issuer, "email8:store", &ca_cert_path)
+            .await?;
+    let mtls = sentin8::middleware::mtls::MtlsConfig::new(
+        &cert.ca_cert_path,
+        &cert.cert_path,
+        &cert.key_path,
+    );
+    sentin8::middleware::mtls::build_mtls_client(&mtls)
+        .map_err(|e| anyhow::anyhow!("email8:store: MTA mTLS transport: {e}"))
+}
+
 /// Build a certificate-presenting Storage client (the store's own
 /// `email8:store` workload identity).
 ///

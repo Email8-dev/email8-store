@@ -424,42 +424,39 @@ pub async fn ingest(
     }
 
     tx.commit().await.map_err(err_db)?;
-    // Sieve `redirect` (RFC 5228 §4.2): a filter on this account forwards
-    // a copy of the message elsewhere. The Store files mail; the MTA owns
-    // the queue, so the forward rides `/v1/internal/submit`.
+    // Sieve `redirect` (RFC 5228 §4.2): a filter on this account forwards a
+    // copy of the message elsewhere. The Store files mail; the MTA owns the
+    // queue, so the forward rides `/v1/internal/submit` - presented with the
+    // STORE's enrolled workload certificate, because no user request is in
+    // flight at delivery time (the account's own filter made the decision).
     //
-    // That endpoint re-verifies the CALLER's token and its
-    // `email8:submission:send` scope, so it needs a credential the Store
-    // is allowed to present on the account's behalf. Until one is
-    // provisioned (`EMAIL8_STORE_TOKEN`), say so ONCE rather than firing
-    // a request that can only 401 - and never fail the delivery: the copy
-    // still reached the user's own mailbox, which is what RFC 5228 §4.2
-    // requires of a rule whose redirect cannot be honoured.
+    // Never fails the delivery: the copy still reached the user's own
+    // mailbox, which is what RFC 5228 §4.2 requires of a rule whose redirect
+    // cannot be honoured.
     if let Some(target) = outcome.redirect_to.clone() {
-        match std::env::var("EMAIL8_STORE_TOKEN") {
-            Ok(token) if !token.is_empty() => {
-                let url = format!(
-                    "{}/v1/internal/submit",
-                    state.config.mta_url.trim_end_matches('/')
-                );
-                let body = serde_json::json!({
-                    "env_id": req.env_id,
-                    "account_id": req.account_id,
-                    // The submit DTO types `user_sub` as a UUID.
-                    "user_sub": _a.user_sub().unwrap_or(Uuid::nil()),
-                    // RFC 5228 §4.2 leaves the envelope sender to the
-                    // server; the null return path (<>) means "no bounce"
-                    // for a filter-generated forward.
-                    "return_path": "",
-                    "recipients": [target.clone()],
-                    "blob_hash": req.blob_hash,
-                    "size": 0,
-                    "source": "sieve",
-                    "idempotency_key": format!("sieve:{}", outcome.email_id),
-                });
-                if let Err(e) = reqwest::Client::new()
+        let body = serde_json::json!({
+            "env_id": req.env_id,
+            "account_id": req.account_id,
+            // The submit DTO types `user_sub` as a UUID; a filter-generated
+            // forward has no user subject.
+            "user_sub": Uuid::nil(),
+            // RFC 5228 §4.2 leaves the envelope sender to the server; the
+            // null return path (<>) means "no bounce" for a forward.
+            "return_path": "",
+            "recipients": [target.clone()],
+            "blob_hash": req.blob_hash,
+            "size": 0,
+            "source": "sieve",
+            "idempotency_key": format!("sieve:{}", outcome.email_id),
+        });
+        let url = format!(
+            "{}/v1/internal/submit",
+            state.config.mta_url.trim_end_matches('/')
+        );
+        match crate::storage_auth::internal_http_client(&state.pool).await {
+            Ok(client) => {
+                if let Err(e) = client
                     .post(&url)
-                    .bearer_auth(token)
                     .json(&body)
                     .send()
                     .await
@@ -471,9 +468,10 @@ pub async fn ingest(
                     );
                 }
             }
-            _ => {
-                warn_redirect_unqueued_once(&target, outcome.email_id);
-            }
+            Err(e) => tracing::warn!(
+                error = %e, target = %target,
+                "email8:store: sieve redirect skipped (workload certificate unavailable)"
+            ),
         }
     }
     Ok(Json(IngestedEmail {
@@ -1752,22 +1750,6 @@ pub async fn sieve_rename(
         return Err((StatusCode::NOT_FOUND, "no such script".into()));
     }
     Ok(Json(SieveRenamed { renamed: true }))
-}
-
-/// Warn (once per process) that a Sieve `redirect` could not be queued
-/// because no Store→MTA credential is provisioned. A repeated identical
-/// warning per message would drown the log; the CONDITION is what matters.
-fn warn_redirect_unqueued_once(target: &str, email_id: Uuid) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            target = %target, email_id = %email_id,
-            "email8:store: sieve redirect not queued - set EMAIL8_STORE_TOKEN \
-             (a credential carrying email8:submission:send) to enable forwards; \
-             the message was still filed for the account"
-        );
-    }
 }
 
 fn err_db(e: sqlx::Error) -> (StatusCode, String) {
