@@ -869,16 +869,24 @@ fn detect_imip(parsed: &ParsedMessage, raw: &[u8]) -> (Option<String>, Option<St
     };
     let cal_text = String::from_utf8_lossy(cal_bytes);
     let lower = cal_text.to_ascii_lowercase();
-    // METHOD from the VCALENDAR body (METHOD:REQUEST).
-    let method = lower
-        .split("method:")
-        .nth(1)
-        .and_then(|rest| {
-            rest.split(['\r', '\n'])
-                .next()
-                .map(|v| v.trim().trim_end_matches(';').to_uppercase())
-        })
-        .filter(|v| !v.is_empty());
+    // RFC 6047 §3.4: the scheduling method is carried EITHER as the
+    // `method=` PARAMETER of the text/calendar Content-Type (what real
+    // clients and the meeting-invite e2e use) OR as the VCALENDAR's
+    // `METHOD:` property. The parameter wins - reading only the property
+    // meant a standard invite was never recognised as iMIP at all, so no
+    // calendar event was ever filed (GRP-06).
+    let method = calendar_part_method(raw, &parts)
+        .or_else(|| {
+            lower
+                .split("method:")
+                .nth(1)
+                .and_then(|rest| {
+                    rest.split(['\r', '\n'])
+                        .next()
+                        .map(|v| v.trim().trim_end_matches(';').to_uppercase())
+                })
+                .filter(|v| !v.is_empty())
+        });
     // UID from the VEVENT UID line.
     let uid = lower
         .split("uid:")
@@ -887,6 +895,30 @@ fn detect_imip(parsed: &ParsedMessage, raw: &[u8]) -> (Option<String>, Option<St
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     (method, uid)
+}
+
+/// The `method=` parameter on the first `text/calendar` part's
+/// Content-Type, normalised to upper case (RFC 6047 §3.4).
+fn calendar_part_method(raw: &[u8], parts: &[email8::mail_core::MimePart]) -> Option<String> {
+    let part = parts.iter().find(|p| p.content_type == "text/calendar")?;
+    // MimePart keeps byte offsets rather than the parameter map, so read
+    // the LAST `Content-Type:` header line before the body - that is the
+    // one belonging to this part (parent headers precede it).
+    let header_slice = &raw[..part.body_offset.min(raw.len())];
+    let text = String::from_utf8_lossy(header_slice);
+    let line = text
+        .rsplit("\r\n")
+        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))?;
+    for param in line.split(';').skip(1) {
+        let (k, v) = param.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case("method") {
+            let value = v.trim().trim_matches('"').to_uppercase();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 /// File the iMIP scheduling object into the account's default calendar
@@ -930,15 +962,32 @@ async fn file_calendar_event(
         "attendee": event.get("ATTENDEE"),
         "cancelled": cancelled,
     });
-    // The account's first calendar (provisioning seeds one).
-    let calendar_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM email8.calendars WHERE account_id = $1 ORDER BY id LIMIT 1",
+    // The account's first calendar, created on demand: provisioning seeds
+    // one for new accounts, but an account provisioned BEFORE that seeding
+    // existed still has none - and a delivered iMIP invite must not be
+    // dropped just because the row is missing (GRP-06).
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM email8.calendars WHERE env_id = $1 AND account_id = $2 ORDER BY id LIMIT 1",
     )
+    .bind(env_id)
     .bind(account_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(calendar_id) = calendar_id else {
-        return Ok(Some(uid)); // no calendar provisioned - skip silently
+    let calendar_id: Uuid = match existing {
+        Some(id) => id,
+        None => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO email8.calendars (id, env_id, account_id, name, sort_order) \
+                 VALUES ($1, $2, $3, 'Default', 0)",
+            )
+            .bind(id)
+            .bind(env_id)
+            .bind(account_id)
+            .execute(&mut *conn)
+            .await?;
+            id
+        }
     };
     let event_id = Uuid::new_v4();
     sqlx::query(
