@@ -75,6 +75,13 @@ pub struct EmailDoc {
     pub metadata: serde_json::Value,
     /// Mailbox memberships + per-mailbox UIDs.
     pub mailboxes: serde_json::Value,
+    /// The full RFC 5322 message, base64-encoded.
+    ///
+    /// POP3 RETR/TOP and IMAP BODY fetches serve the message BYTES, and the
+    /// blob is only reachable through the Store - without this field every
+    /// RETR answered "no such message" because the access layer had no way
+    /// to materialise the body (PROTO-09).
+    pub raw_b64: String,
 }
 
 /// One mailbox email row (IMAP/POP3 projection).
@@ -840,9 +847,20 @@ pub async fn get_email(
         .collect::<Vec<_>>()
         .into();
     tx.commit().await.map_err(err_db)?;
+    // The raw message, for the protocol projections that serve bytes
+    // (POP3 RETR/TOP, IMAP BODY). Fetched from Storage by blob hash.
+    let blob_hash: String = row.get::<String, _>("blob_hash");
+    use base64::Engine;
+    let raw_b64 = match fetch_blob(&state, &blob_hash).await {
+        Ok(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+        Err((_, e)) => {
+            tracing::warn!(error = %e, blob = %blob_hash, "email8:store: raw body unavailable");
+            String::new()
+        }
+    };
     Ok(Json(EmailDoc {
         id: row.get::<Uuid, _>("id"),
-        blob_hash: row.get::<String, _>("blob_hash"),
+        blob_hash,
         thread_id: row.get::<Uuid, _>("thread_id"),
         size: row.get::<i64, _>("size"),
         received_at: row.get::<chrono::DateTime<chrono::Utc>, _>("received_at"),
@@ -854,6 +872,7 @@ pub async fn get_email(
         has_attachment: row.get::<bool, _>("has_attachment"),
         metadata: row.get::<serde_json::Value, _>("metadata"),
         mailboxes,
+        raw_b64,
     }))
 }
 
@@ -967,6 +986,33 @@ pub async fn destroy_emails(
         .execute(&mut *tx)
         .await
         .map_err(err_db)?;
+        // A message that is now in NO mailbox is DESTROYED (RFC 9051 §6.4.3:
+        // expunge removes the message from the mailbox and, once it is in no
+        // other mailbox, from the store). Leaving the `emails` row behind
+        // made it still visible to JMAP - the message reappeared in the
+        // conversation view after every successful EXPUNGE (IMAP-05). The
+        // tombstone is stamped rather than hard-deleted so a sync window
+        // can still report the removal.
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM email8.email_mailboxes \
+             WHERE account_id = $1 AND email_id = $2",
+        )
+        .bind(req.account_id)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(err_db)?;
+        if remaining == 0 {
+            sqlx::query(
+                "UPDATE email8.emails SET deleted_at = now() \
+                 WHERE account_id = $1 AND id = $2 AND deleted_at IS NULL",
+            )
+            .bind(req.account_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err_db)?;
+        }
         // Changelog `destroyed` entry. The canonical row carries the
         // allocated `change_id` + the `changes` document (the
         // `change_type`/`record_id` columns are read-only conveniences,
@@ -1361,8 +1407,12 @@ pub async fn sieve_list(
     .await?;
     let mut tx = state.pool.begin().await.map_err(err_db)?;
     auth::set_mail_tenant_context(&mut tx, &_a, req.env_id, req.account_id).await;
+    // `sieve_scripts` has no `updated_at` column - selecting one aborted the
+    // query and the handler answered a database error, which the ManageSieve
+    // session surfaced as `NO "error decoding response body"` on every
+    // LISTSCRIPTS (PROTO-11).
     let rows = sqlx::query(
-        "SELECT s.id, s.name, s.is_active, s.size, s.updated_at \
+        "SELECT s.id, s.name, s.is_active, s.size \
          FROM email8.sieve_scripts s \
          WHERE s.account_id = $1 ORDER BY s.name",
     )
