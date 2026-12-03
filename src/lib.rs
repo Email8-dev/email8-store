@@ -11,6 +11,7 @@ pub mod auth;
 pub mod compose;
 pub mod config;
 pub mod data_api;
+pub mod data_dav;
 pub mod event_consumer;
 pub mod jmap;
 pub mod jmap_objects;

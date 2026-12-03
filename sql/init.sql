@@ -460,7 +460,7 @@ DECLARE
         'emails', 'email_mailboxes', 'threads', 'thread_members',
         'identities', 'sieve_scripts', 'push_subscriptions',
         'calendars', 'calendar_events', 'addressbooks',
-        'contact_cards', 'file_nodes'
+        'contact_cards', 'file_nodes', 'dav_collections', 'dav_items'
     ];
     -- Env-scoped tables (no per-account holder): admin/config surfaces.
     env_tables CONSTANT text[] := ARRAY[
@@ -648,3 +648,120 @@ AS $$
     WHERE relayed = false AND relay_attempts < 10
       AND (next_retry_at IS NULL OR next_retry_at <= now());
 $$;
+
+-- ── DAV backing store (access design §6) ─────────────────────────────────
+-- Groupware collections + items as served by the Access DAV projection
+-- (CalDAV / CardDAV / WebDAV). A collection IS the DAV path segment the
+-- client created (MKCALENDAR/MKCOL), so (env, account, kind, path) is its
+-- unique key; items live under their collection and content-address their
+-- bytes in Sentin8:Storage like email blobs do.
+--
+-- This table is the DAV-side identity; the JMAP groupware surface
+-- (calendars/addressbooks/contact_cards/calendar_events) stays the
+-- app-facing one and is untouched by it.
+CREATE TABLE IF NOT EXISTS email8.dav_collections (
+    env_id        UUID NOT NULL,
+    account_id    UUID NOT NULL REFERENCES email8.principals(id) ON DELETE CASCADE,
+    id            UUID NOT NULL DEFAULT gen_random_uuid(),
+    kind          TEXT NOT NULL CHECK (kind IN ('calendar', 'addressbook', 'file')),
+    path          TEXT NOT NULL,                  -- DAV collection path segment
+    display_name  TEXT NOT NULL,
+    dead_properties JSONB NOT NULL DEFAULT '{}',  -- RFC 4918 §5.4 PROPPATCH
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, id),
+    UNIQUE (id),
+    UNIQUE (account_id, kind, path)
+);
+
+CREATE TABLE IF NOT EXISTS email8.dav_items (
+    env_id        UUID NOT NULL,
+    account_id    UUID NOT NULL REFERENCES email8.principals(id) ON DELETE CASCADE,
+    id            UUID NOT NULL DEFAULT gen_random_uuid(),
+    collection_id UUID NOT NULL REFERENCES email8.dav_collections(id) ON DELETE CASCADE,
+    path          TEXT NOT NULL,                  -- DAV item path (unique per collection)
+    blob_hash     TEXT NOT NULL,                  -- content-addressed bytes in Storage
+    content_type  TEXT NOT NULL,
+    size          BIGINT NOT NULL,
+    etag          TEXT NOT NULL,
+    uid           TEXT,                           -- iCalendar UID / vCard UID when parseable
+    start_at      TIMESTAMPTZ,                    -- VEVENT DTSTART (time-range REPORTs)
+    end_at        TIMESTAMPTZ,                    -- VEVENT DTEND
+    fn_text       TEXT,                           -- vCard FN (text-match REPORTs)
+    dead_properties JSONB NOT NULL DEFAULT '{}',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, id),
+    UNIQUE (account_id, collection_id, path)
+);
+
+-- Service-role grants for the DAV tables: the store writes them via the
+-- internal endpoints, Access reads/writes them only through the store's
+-- same endpoints - but the store role also needs them because the
+-- `email8` shared-schema convention grants every table in init.sql §grants
+-- (the migration-5 vacation block repeats the pattern).
+DO $$
+BEGIN
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON email8.dav_collections, email8.dav_items TO email8_store_service';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON email8.dav_collections, email8.dav_items TO email8_access_service';
+END $$;
+
+-- RLS for the DAV tables (the §RLS loop above ran BEFORE these CREATE
+-- TABLEs on a fresh DB, so the tables would otherwise ride policy-less;
+-- the holder pattern matches the acct_tables policy exactly).
+ALTER TABLE email8.dav_collections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email8.dav_collections FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS dav_collections_tenant ON email8.dav_collections;
+CREATE POLICY dav_collections_tenant ON email8.dav_collections FOR ALL USING (
+    sentin8_context_initialized()
+    AND (
+        sentin8_bypass_rls()
+        OR (env_id = sentin8_current_env_id()
+            AND (
+                account_id = sentin8_current_account_id()
+                OR sentin8_is_env_admin()
+                OR (sentin8_has_scope('holder:view-all')
+                    AND sentin8_current_token_tp() = 'm2m')
+            ))
+    )
+) WITH CHECK (
+    sentin8_context_initialized()
+    AND (
+        sentin8_bypass_rls()
+        OR (env_id = sentin8_current_env_id()
+            AND (
+                account_id = sentin8_current_account_id()
+                OR sentin8_is_env_admin()
+                OR (sentin8_has_scope('holder:view-all')
+                    AND sentin8_current_token_tp() = 'm2m')
+            ))
+    )
+);
+ALTER TABLE email8.dav_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE email8.dav_items FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS dav_items_tenant ON email8.dav_items;
+CREATE POLICY dav_items_tenant ON email8.dav_items FOR ALL USING (
+    sentin8_context_initialized()
+    AND (
+        sentin8_bypass_rls()
+        OR (env_id = sentin8_current_env_id()
+            AND (
+                account_id = sentin8_current_account_id()
+                OR sentin8_is_env_admin()
+                OR (sentin8_has_scope('holder:view-all')
+                    AND sentin8_current_token_tp() = 'm2m')
+            ))
+    )
+) WITH CHECK (
+    sentin8_context_initialized()
+    AND (
+        sentin8_bypass_rls()
+        OR (env_id = sentin8_current_env_id()
+            AND (
+                account_id = sentin8_current_account_id()
+                OR sentin8_is_env_admin()
+                OR (sentin8_has_scope('holder:view-all')
+                    AND sentin8_current_token_tp() = 'm2m')
+            ))
+    )
+);

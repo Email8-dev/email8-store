@@ -167,6 +167,8 @@ erDiagram
     principals ||--o{ addressbooks : "owns"
     addressbooks ||--o{ contact_cards : "contains"
     principals ||--o{ file_nodes : "owns (dav)"
+    principals ||--o{ dav_collections : "owns (dav projection)"
+    dav_collections ||--o{ dav_items : "contains"
     groups ||--o{ group_members : "members"
     domains }o--|| principals : "catch-all target"
     dnsbl_zones }o--|| env : "per env"
@@ -197,6 +199,8 @@ erDiagram
 | `email8.vacation_responders` | PK(account,sender), last_sent_at, send_count - RFC 3834 §5.2 per-sender rate limit on the autoresponder | account |
 | `email8.push_subscriptions` | PK(account,id), types SMALLINT[], endpoint, keys, verification_code, verified, expires_at | account |
 | `email8.calendars` / `calendar_events` / `addressbooks` / `contact_cards` / `file_nodes` | groupware objects; `calendar_events.uid` UNIQUE(account,uid); `contact_cards.emails` GIN; node_type CHECK(file,directory,symlink) | account |
+| `email8.dav_collections` | PK(account,id) + UNIQUE(id) + UNIQUE(account,kind,path), kind CHECK(calendar,addressbook,file), display_name, dead_properties JSONB | account |
+| `email8.dav_items` | PK(account,id), FK collection (id-based), path UNIQUE(account,collection,path), blob_hash, content_type, size, etag, uid, start_at/end_at TIMESTAMPTZ, fn_text, dead_properties | account |
 | `email8.sequences` | PK(account,kind), next_id | env |
 | `store.outbox` (leaf) | DBX outbox; helper `public.sentin8_outbox_unrelayed_envs()` probes `{leaf}.outbox` via search_path | FORCE-RLS env policies |
 | `store.audit_journal` (leaf) | 15-column AUDJOUR contract | FORCE-RLS |
@@ -268,7 +272,22 @@ The reply is rendered by `compose` and queued through the MTA
 | GET | `/v1/internal/acl/rights` | `email8:mail:read` | effective rights |
 | GET | `/v1/internal/email/{env_id}/{account_id}/{email_id}` | `email8:mail:read` | single email raw+metadata |
 | POST | `/v1/internal/sieve/{list,get,put,setactive,delete,rename}` | `email8:sieve:manage` | Sieve backing store |
+| POST | `/v1/internal/dav/collection` | per-kind DAV write | ensure a DAV collection (MKCOL/MKCALENDAR upsert, `created` 201/200) |
+| POST | `/v1/internal/dav/collection/update` | per-kind DAV write | collection display-name + dead-property merge (PROPPATCH) |
+| POST | `/v1/internal/dav/item/put` | per-kind DAV write | store an item (content-addressed blob + etag + UID/DTSTART/DTEND/FN) |
+| POST | `/v1/internal/dav/item/get` | `email8:groupware:read` | fetch an item body + metadata |
+| POST | `/v1/internal/dav/item/delete` | per-kind DAV write | remove an item (RFC 4918 §9.6) |
+| POST | `/v1/internal/dav/item/list` | `email8:groupware:read` | listing / REPORT rows (time-range, FN text-match, sync watermark) |
 | GET | `/v1/health` | none | liveness |
+
+The DAV backing store (`data_dav.rs`, §2 access design §6) is the
+persistence behind the Access DAV projection: `dav_collections` and
+`dav_items` (§3) mirror the CalDAV/CardDAV/WebDAV namespace, item
+blobs content-address into `email8/blobs/{blake3}` like email bodies,
+and the SQL-side query columns (UID, DTSTART/DTEND, FN) let the
+RFC 4791 §9 time-range and RFC 6352 §9.5 text-match REPORTs answer
+without reading blobs. Sync-collection tokens (RFC 6578 §3.3) derive
+from the collection's `max(updated_at)` watermark.
 
 ```mermaid
 sequenceDiagram
@@ -293,7 +312,7 @@ sequenceDiagram
 
 | Method | Path | Gate | Purpose |
 |---|---|---|---|
-| GET/POST | `/v1/admin/{*page}` | `email8:admin:*` | SDUI pages `overview`(0xe1b1), `users`(0xe7fd), `domains`(0xe157), `groups`(0xe8af), `quotas`(0xe263) |
+| GET/POST | `/v1/admin/{*page}` (+ literal GET `/v1/admin/domains`, `/v1/admin/groups`) | `email8:admin:*` | SDUI pages `overview`(0xe1b1), `users`(0xe7fd), `domains`(0xe157), `groups`(0xe8af), `quotas`(0xe263); the literal GETs exist because Axum prefers a literal over the catch-all and would 405 the domain page otherwise |
 | * | `/v1/admin/policy-sets…`, `/relations…`, `/attributes…` | platform policy admin | shared Shield admin surface |
 
 **Error codes** (12 registered): `email8_mailbox_not_found`,

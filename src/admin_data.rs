@@ -27,6 +27,124 @@ pub struct AdminQuery {
     pub account_id: Option<Uuid>,
 }
 
+/// `GET /v1/admin/domains` - the same row data the SDUI page dispatch
+/// serves for the domains page. The literal route carries a GET arm because
+/// Axum 0.8 prefers a literal over the `{*page}` catch-all: without one the
+/// domain page alone answered 405 and the admin page sweep failed.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/domains",
+    params(
+        ("target_env_id" = Option<Uuid>, Query, description = "REQUIRED target env"),
+        ("account_id" = Option<Uuid>, Query, description = "Optional account scope"),
+    ),
+    responses(
+        (status = 200, description = "Domain rows", body = AdminDataRows),
+        (status = 400, description = "Missing target_env_id"),
+        (status = 403, description = "Missing email8 admin scope"),
+    ),
+    tag = "email8-store",
+)]
+pub async fn domains_page(
+    State(state): State<StateHack>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+) -> Result<Json<AdminDataRows>, (StatusCode, String)> {
+    let env_id = q
+        .target_env_id
+        .ok_or((StatusCode::BAD_REQUEST, "missing target_env_id".into()))?;
+    let _a = auth::require_mail_auth(
+        &state.config,
+        &state.workload_registry,
+        &state.core.admin.policy,
+        &headers,
+        "email8:admin:domains",
+    )
+    .await?;
+
+    // explicit transaction - the context stamp is transaction-local and
+    // would evaporate before the data query on an autocommit connection.
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    auth::set_mail_tenant_context(&mut tx, &_a, env_id, q.account_id.unwrap_or(Uuid::nil()))
+        .await;
+    let domains: Vec<(Uuid, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, is_enabled, catch_all_account_id::text \
+         FROM email8.domains WHERE env_id = $1 ORDER BY name",
+    )
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(AdminDataRows::Items {
+        items: domains
+            .into_iter()
+            .map(|(id, name, enabled, catch_all)| {
+                serde_json::json!({
+                    "id": id, "name": name, "is_enabled": enabled,
+                    "catch_all": catch_all,
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /v1/admin/groups` - the same row data the SDUI page dispatch serves
+/// for the groups page; same literal-route-GET reasoning as `domains_page`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/groups",
+    params(
+        ("target_env_id" = Option<Uuid>, Query, description = "REQUIRED target env"),
+        ("account_id" = Option<Uuid>, Query, description = "Optional account scope"),
+    ),
+    responses(
+        (status = 200, description = "Group rows", body = AdminDataRows),
+        (status = 400, description = "Missing target_env_id"),
+        (status = 403, description = "Missing email8 admin scope"),
+    ),
+    tag = "email8-store",
+)]
+pub async fn groups_page(
+    State(state): State<StateHack>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+) -> Result<Json<AdminDataRows>, (StatusCode, String)> {
+    let env_id = q
+        .target_env_id
+        .ok_or((StatusCode::BAD_REQUEST, "missing target_env_id".into()))?;
+    let _a = auth::require_mail_auth(
+        &state.config,
+        &state.workload_registry,
+        &state.core.admin.policy,
+        &headers,
+        "email8:admin:groups",
+    )
+    .await?;
+
+    let mut tx = state.pool.begin().await.map_err(err_db)?;
+    auth::set_mail_tenant_context(&mut tx, &_a, env_id, q.account_id.unwrap_or(Uuid::nil()))
+        .await;
+    let groups: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, address, description FROM email8.groups WHERE env_id = $1 ORDER BY address",
+    )
+    .bind(env_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(err_db)?;
+    tx.commit().await.map_err(err_db)?;
+    Ok(Json(AdminDataRows::Items {
+        items: groups
+            .into_iter()
+            .map(|(id, address, description)| {
+                serde_json::json!({
+                    "id": id, "address": address, "description": description,
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
 /// `POST /v1/admin/{page}` - data for the admin viewer pages.
 #[utoipa::path(
     post,

@@ -37,7 +37,7 @@ data**. It delivers:
 | 6 | Attachments/blobs | Upload/download endpoints; content-addressed storage; blob quota checks |
 | 7 | Push | SSE EventSource (per-account Email/Mailbox state), RFC 8887 JMAP-over-WebSocket |
 | 8 | Submission bridge | `EmailSubmission/set` stores the draft then hands off to the MTA via its internal submit |
-| 9 | Internal data API | The typed surface IMAP/POP3/Sieve/DAV/MTA consume (resolve, ingest, lists, changes, ACL, sieve CRUD, quota, email fetch) |
+| 9 | Internal data API | The typed surface IMAP/POP3/Sieve/DAV/MTA consume (resolve, ingest, lists, changes, ACL, sieve CRUD, DAV backing store, quota, email fetch) |
 | 10 | Sieve backing store | Script storage + activation (bytes in Storage) |
 | 11 | ACL sharing | 16-bit rights, grant/revoke, effective-rights evaluation, share events |
 | 12 | Provisioning | Bus consumer provision principals + folders on `sentin8:auth:user:created` |

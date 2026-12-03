@@ -25,6 +25,8 @@ mod config;
 #[allow(dead_code)]
 mod data_api;
 #[allow(dead_code)]
+mod data_dav;
+#[allow(dead_code)]
 mod event_consumer;
 #[allow(dead_code)]
 mod jmap;

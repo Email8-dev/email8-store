@@ -50,7 +50,23 @@ permit(principal, action == Action::\"email8:submission:send\", resource) when {
 permit(principal, action == Action::\"email8:submission:send\", resource) when { principal.scopes.contains(\"email8:mail:receive\") };
 permit(principal, action == Action::\"email8:submission:send\", resource) when { principal.scopes.contains(\"sentin8:sys:admin\") };
 permit(principal, action == Action::\"email8:submission:send\", resource) when { principal.scopes.contains(\"sentin8:sys:org:admin\") };
-permit(principal, action == Action::\"email8:submission:send\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };";
+permit(principal, action == Action::\"email8:submission:send\", resource) when { principal.scopes.contains(\"sentin8:sys:env:admin\") };
+permit(principal, action == Action::\"email8:calendar:write\", resource) when { principal.scopes.contains(\"email8:calendar:write\") };
+permit(principal, action == Action::\"email8:calendar:write\", resource) when { principal.scopes.contains(\"email8:admin:dav\") };
+permit(principal, action == Action::\"email8:calendar:write\", resource) when { principal.scopes.contains(\"email8:mail:write\") };
+permit(principal, action == Action::\"email8:contacts:write\", resource) when { principal.scopes.contains(\"email8:contacts:write\") };
+permit(principal, action == Action::\"email8:contacts:write\", resource) when { principal.scopes.contains(\"email8:admin:dav\") };
+permit(principal, action == Action::\"email8:contacts:write\", resource) when { principal.scopes.contains(\"email8:mail:write\") };
+permit(principal, action == Action::\"email8:files:write\", resource) when { principal.scopes.contains(\"email8:files:write\") };
+permit(principal, action == Action::\"email8:files:write\", resource) when { principal.scopes.contains(\"email8:admin:dav\") };
+permit(principal, action == Action::\"email8:files:write\", resource) when { principal.scopes.contains(\"email8:mail:write\") };
+permit(principal, action == Action::\"email8:groupware:read\", resource) when { principal.scopes.contains(\"email8:mail:read\") };
+permit(principal, action == Action::\"email8:groupware:read\", resource) when { principal.scopes.contains(\"email8:groupware:read\") };
+permit(principal, action == Action::\"email8:groupware:read\", resource) when { principal.scopes.contains(\"email8:admin:dav\") };
+permit(principal, action == Action::\"email8:admin:users\", resource) when { principal.scopes.contains(\"email8:admin:users\") };
+permit(principal, action == Action::\"email8:admin:domains\", resource) when { principal.scopes.contains(\"email8:admin:domains\") };
+permit(principal, action == Action::\"email8:admin:groups\", resource) when { principal.scopes.contains(\"email8:admin:groups\") };
+permit(principal, action == Action::\"email8:admin:quotas\", resource) when { principal.scopes.contains(\"email8:admin:quotas\") };";
 
 /// Default declarative policy set (Sentin8:Policy design §3.2/§3.4,
 /// seeded by `vertical enroll` as `origin='platform'`, `mode='enforced'`):

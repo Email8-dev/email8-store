@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 
 use crate::config::StoreConfig;
 use crate::data_api::{self, AppState};
+use crate::data_dav;
 
 pub async fn build_state(core: sentin8::shell::ServiceCore) -> anyhow::Result<AppState> {
     let config = StoreConfig::from_env();
@@ -133,6 +134,20 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
         )
         .route("/v1/internal/sieve/delete", post(data_api::sieve_delete))
         .route("/v1/internal/sieve/rename", post(data_api::sieve_rename))
+        // DAV backing store (access design §6; the Access DAV projection
+        // proxies these - collections, items, listings, dead props).
+        .route(
+            "/v1/internal/dav/collection",
+            post(data_dav::ensure_collection),
+        )
+        .route(
+            "/v1/internal/dav/collection/update",
+            post(data_dav::update_collection),
+        )
+        .route("/v1/internal/dav/item/put", post(data_dav::put_item))
+        .route("/v1/internal/dav/item/get", post(data_dav::get_item))
+        .route("/v1/internal/dav/item/delete", post(data_dav::delete_item))
+        .route("/v1/internal/dav/item/list", post(data_dav::list_items))
         // Admin API + SDUI pages
         .route(
             "/v1/admin/{*page}",
@@ -141,13 +156,18 @@ pub fn routes(router: axum::Router<AppState>) -> axum::Router<AppState> {
         // Domain write API (the mail-domain registry - previously DB-only).
         // Routed BEFORE the `{*page}` catch-all so the literal path wins; a
         // wildcard route in axum matches the most specific registration.
+        // GET is accepted here too (Axum 0.8 prefers the literal), so the
+        // SDUI pages list the registry rows the same way every other page
+        // does - without it the domain page alone answered 405.
         .route(
             "/v1/admin/domains",
-            post(crate::admin_data::register_domain).put(crate::admin_data::update_domain),
+            post(crate::admin_data::register_domain)
+                .put(crate::admin_data::update_domain)
+                .get(crate::admin_data::domains_page),
         )
         .route(
             "/v1/admin/groups",
-            post(crate::admin_data::register_group),
+            post(crate::admin_data::register_group).get(crate::admin_data::groups_page),
         )
         // ── Sentin8:Policy admin API (Phase 28 §3.6 - shared
         // implementation; handlers generic over this state via
